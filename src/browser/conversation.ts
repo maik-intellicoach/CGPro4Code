@@ -1959,7 +1959,7 @@ export async function deepResearchStillSelected(page: Page): Promise<boolean> {
  * as an inline app mention (live 14:23 atom: span[app-mention-name="<app>"],
  * contenteditable=false)? Exact name match, so another app never counts.
  */
-export async function sourceAppStillAttached(page: Page, app: string): Promise<boolean> {
+export async function sourceAppStillAttached(page: Page, app: string, logMissing = true): Promise<boolean> {
   const name = app.trim();
   if (!name) return false;
   const found = await page.evaluate(({ composerSelector, name }) => {
@@ -1970,7 +1970,7 @@ export async function sourceAppStillAttached(page: Page, app: string): Promise<b
     }
     return false;
   }, { composerSelector: joinSelectors(SELECTORS.composer), name }).catch(() => false);
-  if (!found) console.error(`[cgpro:deep-research] source app not attached before submission: ${JSON.stringify(name.slice(0, 80))}`);
+  if (!found && logMissing) console.error(`[cgpro:deep-research] source app not attached before submission: ${JSON.stringify(name.slice(0, 80))}`);
   return found === true;
 }
 
@@ -2662,12 +2662,26 @@ export async function setConnector(page: Page, name: string, protectDraft = fals
   // Clear the failed @ query before trying older plus-menu layouts.
   await clearTypedConnectorQuery(page, composer, protectDraft);
   step("picker-missing");
+  await selectConnectorFromPlusMenu(page, connectorName, protectDraft, step);
+}
+
+/**
+ * P-035 2026-12-13. The '+' menu half of `setConnector`: open the composer
+ * tools menu and select the exact app there (Developer mode, plugin search, or
+ * an Apps/Connectors/More submenu), never touching the composer text.
+ */
+async function selectConnectorFromPlusMenu(
+  page: Page,
+  connectorName: string,
+  protectDraft: boolean,
+  step: (label: string) => void,
+): Promise<void> {
   if (!(await openComposerToolsPopover(page))) {
     if (!protectDraft) await recordConnectorDiagnostics(page);
     throw new Error(`ChatGPT connector picker is unavailable; could not select "${connectorName}".`);
   }
 
-  connector = await visibleComposerTool(page, connectorName, "include");
+  let connector = await visibleComposerTool(page, connectorName, "include");
   if (!connector) {
     // Personal Pro custom MCP connectors live behind the distinct
     // "Developer mode" entry in the plus menu. They are connected apps but
@@ -2751,6 +2765,31 @@ export async function setConnector(page: Page, name: string, protectDraft = fals
   // every canary while personal, strengths and ms1980 passed.
   await page.keyboard.press("Escape").catch(() => undefined);
   await page.waitForTimeout(150);
+}
+
+/**
+ * P-035 2026-12-13. Attach an app as the source of an already selected native
+ * Deep Research turn, from the '+' menu only. Live 13:51-15:03: `setConnector`
+ * starts by clearing the composer (Meta+A, Backspace) and typing '@', which
+ * removes a Deep Research selection made before it, and Deep Research chosen
+ * after the app removed the app. P-045 13:30 saw both stay when Deep Research
+ * and then the app are each picked from the '+' menu. This route never clears,
+ * selects or types into the composer; it ends by confirming the app chip.
+ */
+export async function attachAppFromPlusMenu(page: Page, name: string): Promise<void> {
+  const app = name.trim();
+  if (!app) throw new Error("app name must not be empty");
+  let markAt = Date.now();
+  const step = (label: string): void => {
+    console.error(`[cgpro:connector] plus-only step=${label} ms=${Date.now() - markAt}`);
+    markAt = Date.now();
+  };
+  if (await sourceAppStillAttached(page, app, false)) {
+    step("already-attached");
+    return;
+  }
+  await selectConnectorFromPlusMenu(page, app, false, step);
+  step("selected");
 }
 
 /**
