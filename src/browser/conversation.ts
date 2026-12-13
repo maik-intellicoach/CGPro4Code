@@ -1954,6 +1954,26 @@ export async function deepResearchStillSelected(page: Page): Promise<boolean> {
   return false;
 }
 
+/**
+ * P-035 2026-12-13. Read-only: is the named app still attached in the composer
+ * as an inline app mention (live 14:23 atom: span[app-mention-name="<app>"],
+ * contenteditable=false)? Exact name match, so another app never counts.
+ */
+export async function sourceAppStillAttached(page: Page, app: string): Promise<boolean> {
+  const name = app.trim();
+  if (!name) return false;
+  const found = await page.evaluate(({ composerSelector, name }) => {
+    for (const composer of Array.from(document.querySelectorAll<HTMLElement>(composerSelector))) {
+      for (const el of Array.from(composer.querySelectorAll<HTMLElement>("[app-mention-name]"))) {
+        if (el !== composer && el.getAttribute("app-mention-name") === name) return true;
+      }
+    }
+    return false;
+  }, { composerSelector: joinSelectors(SELECTORS.composer), name }).catch(() => false);
+  if (!found) console.error(`[cgpro:deep-research] source app not attached before submission: ${JSON.stringify(name.slice(0, 80))}`);
+  return found === true;
+}
+
 async function deepResearchMention(page: Page, placeCaret: boolean): Promise<boolean> {
   const found = await page.evaluate(({ composerSelector, mentionSelector, text, attributes, pattern, placeCaret }) => {
     const matcher = new RegExp(pattern, "i");

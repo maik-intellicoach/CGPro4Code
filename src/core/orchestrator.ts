@@ -19,6 +19,7 @@ import {
   setConnector,
   setDeepResearch,
   deepResearchStillSelected,
+  sourceAppStillAttached,
   setWebSearch,
   stopCurrentTurn,
   turnFailureNoticeVisible,
@@ -479,6 +480,11 @@ function runAskInner(
                   // as a mention, not a pill; either counts, none refuses.
                   if (!(await deepResearchStillSelected(page))) {
                     throw new Error("native Deep Research is not selected beside its source app before submission");
+                  }
+                  // Review r3 debt B: the app goes in first, so Deep Research
+                  // could displace it; never submit a source turn without it.
+                  if (!(await sourceAppStillAttached(page, opts.deepResearchSource))) {
+                    throw new Error("the Deep Research source app is not attached before submission");
                   }
                 } else {
                   await requireSelector(page, SELECTORS_DUMP.deepResearchSelected, "native Deep Research before submission", 8_000);
