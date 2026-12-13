@@ -18,6 +18,7 @@ import {
   sendPrompt,
   setConnector,
   setDeepResearch,
+  deepResearchStillSelected,
   setWebSearch,
   stopCurrentTurn,
   turnFailureNoticeVisible,
@@ -470,7 +471,15 @@ function runAskInner(
           async () => {
             try {
               if (opts.deepResearch) {
-                await requireSelector(page, SELECTORS_DUMP.deepResearchSelected, "native Deep Research before submission", 8_000);
+                if (opts.deepResearchSource !== undefined) {
+                  // With an app attached the Deep Research selection may render
+                  // as a mention, not a pill; either counts, none refuses.
+                  if (!(await deepResearchStillSelected(page))) {
+                    throw new Error("native Deep Research is not selected beside its source app before submission");
+                  }
+                } else {
+                  await requireSelector(page, SELECTORS_DUMP.deepResearchSelected, "native Deep Research before submission", 8_000);
+                }
               }
               if (modelSlug === "gpt-6-pro" || opts.deepResearch) {
                 const selection = await ensureProSixMaximum(page);

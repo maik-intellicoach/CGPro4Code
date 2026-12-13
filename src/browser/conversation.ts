@@ -1921,6 +1921,39 @@ export async function setDeepResearch(page: Page, on = true): Promise<boolean> {
  * a collapsed selection is put directly after the mention (`Range.setStartAfter`)
  * so one Backspace removes exactly that mention. In-tab JavaScript only.
  */
+/**
+ * P-035 2026-12-13. Read-only: is native Deep Research still selected once an
+ * app is attached as its source? With an app chip beside it, the composer can
+ * render Deep Research as an inline `deep-research` app mention instead of its
+ * usual pill (13:51 live: the pill selector stopped resolving). Either form
+ * counts. When neither is found, one content-free line names the composer's
+ * selection atoms (tag, mention/pill attribute values, short label), never the
+ * prompt text, so the next failure shows what the page holds.
+ */
+export async function deepResearchStillSelected(page: Page): Promise<boolean> {
+  for (const selector of SELECTORS.deepResearchSelected) {
+    if (await page.locator(selector).first().isVisible().catch(() => false)) return true;
+    if (await page.locator(selector).count().catch(() => 0)) return true;
+  }
+  if (await deepResearchMention(page, false)) return true;
+  const atoms = await page.evaluate((composerSelector) => {
+    const out: string[] = [];
+    for (const composer of Array.from(document.querySelectorAll<HTMLElement>(composerSelector))) {
+      for (const el of Array.from(composer.querySelectorAll<HTMLElement>("[app-mention-name],[app-mention-path],[data-inline-selection-pill],[data-id],[data-prompt-link-label],[contenteditable='false']"))) {
+        const attrs = ["app-mention-name", "app-mention-path", "data-id", "data-prompt-link-label", "contenteditable"]
+          .map((name) => [name, el.getAttribute(name)] as const)
+          .filter(([, value]) => value !== null)
+          .map(([name, value]) => `${name}=${String(value).slice(0, 60)}`);
+        out.push(`${el.tagName.toLowerCase()}{${attrs.join(",")}} "${(el.textContent ?? "").replace(/\s+/g, " ").trim().slice(0, 40)}"`);
+        if (out.length >= 12) return out;
+      }
+    }
+    return out;
+  }, joinSelectors(SELECTORS.composer)).catch(() => [] as string[]);
+  console.error(`[cgpro:deep-research] not found with source attached; composer atoms=${JSON.stringify(atoms)}`);
+  return false;
+}
+
 async function deepResearchMention(page: Page, placeCaret: boolean): Promise<boolean> {
   const found = await page.evaluate(({ composerSelector, mentionSelector, text, attributes, pattern, placeCaret }) => {
     const matcher = new RegExp(pattern, "i");
