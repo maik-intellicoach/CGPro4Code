@@ -33,6 +33,7 @@ import { asPreSubmitStepFailure, classifyInteractionFailure, ConnectorEvidenceRa
 import { requireAccount, verifyFiling, type FilingProof } from "../api/conversation-filing.js";
 import { joinSelectors, SELECTORS as SELECTORS_DUMP } from "../browser/selectors.js";
 import { fetchLatestTurnConnectorState, type LatestTurnConnectorState, fetchLatestNativeResearchReport, fetchNativeResearchUserNodes, type NativeResearchReport } from "../api/conversations.js";
+import { formatPreSendProof } from "./proof-line.js";
 
 const CONNECTOR_EVIDENCE_POLL_MS = 30_000;
 const CONNECTOR_EVIDENCE_RATE_LIMIT_BACKOFF_MS = 120_000;
@@ -457,6 +458,13 @@ function runAskInner(
                 const selection = await ensureProSixMaximum(page);
                 if (opts.deepResearch) nativeMaximumVerified = true;
                 emitter.push({ type: "tool", name: "model-thinking-verified", meta: selection });
+                console.error(formatPreSendProof({
+                  at: new Date(),
+                  invocationId: opts.invocationId,
+                  model: selection.model,
+                  power: selection.power,
+                  deepResearch: opts.deepResearch === true,
+                }));
               }
             } catch (error) {
               verifyFailed = true;

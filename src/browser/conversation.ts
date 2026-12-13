@@ -1494,7 +1494,7 @@ export async function ensureProSixMaximum(
     console.error(
       `[cgpro:model] Pro effort on the picker's newest model: effort="${effortLabel}" ` +
         `selected="${picked.checked}" of [${picked.entries.join(", ")}] ` +
-        `catalogue="${catalogueLabel}"` +
+        `catalogue="${catalogueLabel}" power=${current}/${max} at=${new Date().toISOString()}` +
         (process.env.CGPRO_PICKER_DUMP === "1"
           ? ` pickerEntries=${await describePickerEntries(page)}`
           : ""),
