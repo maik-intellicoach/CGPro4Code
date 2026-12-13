@@ -16,6 +16,16 @@ describe("formatPreSendProof (P-035 G22)", () => {
     expect(line).toContain("deepResearch=off");
   });
 
+  it("names the Deep Research source app when one is attached", () => {
+    const line = formatPreSendProof({ at, invocationId: "inv-9", model: "Latest", power: 4, deepResearch: true, deepResearchSource: 'p035-low-risk-workstation' });
+    expect(line.endsWith('deepResearch=selected source="p035-low-risk-workstation"')).toBe(true);
+    const plain = formatPreSendProof({ at, model: "Latest", power: 4, deepResearch: true });
+    expect(plain).not.toContain("source=");
+    const hostile = formatPreSendProof({ at, model: "Latest", power: 4, deepResearch: true, deepResearchSource: 'a"b\nc' });
+    expect(hostile.split("\n")).toHaveLength(1);
+    expect(hostile).toContain('source="a b c"');
+  });
+
   it("keeps a hostile label or id on one line and inside its quotes", () => {
     const line = formatPreSendProof({ at, invocationId: "a b\n[cgpro:turn] x", model: 'G"6\nfake', power: 1, deepResearch: false });
     expect(line.split("\n")).toHaveLength(1);

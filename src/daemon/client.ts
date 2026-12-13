@@ -352,6 +352,7 @@ export function askViaDaemon(
     web: opts.web,
     deepResearch: opts.deepResearch,
     connector: opts.connector,
+    deepResearchSource: opts.deepResearchSource,
     images: opts.images,
     conversationId: opts.conversationId,
     gizmoId: opts.gizmoId,

@@ -2373,6 +2373,7 @@ export async function handleAsk(
       web: body.web,
       deepResearch: body.deepResearch === true,
       connector: typeof body.connector === "string" ? body.connector : undefined,
+      deepResearchSource: typeof body.deepResearchSource === "string" ? body.deepResearchSource : undefined,
       images: body.images ?? [],
       conversationId: body.conversationId,
       gizmoId: body.gizmoId,

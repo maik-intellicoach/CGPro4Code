@@ -11,6 +11,8 @@ export interface PreSendProof {
   model: string;
   power: number;
   deepResearch: boolean;
+  /** The app attached as the Deep Research source, if any. */
+  deepResearchSource?: string;
 }
 
 export function formatPreSendProof(proof: PreSendProof): string {
@@ -18,6 +20,9 @@ export function formatPreSendProof(proof: PreSendProof): string {
   const invocation = (proof.invocationId ?? "").replace(/[^A-Za-z0-9._:-]/g, "").slice(0, 80) || "none";
   return (
     `[cgpro:turn] pre-send proof at=${proof.at.toISOString()} invocation=${invocation} ` +
-    `model="${label}" power=${proof.power} deepResearch=${proof.deepResearch ? "selected" : "off"}`
+    `model="${label}" power=${proof.power} deepResearch=${proof.deepResearch ? "selected" : "off"}` +
+    (proof.deepResearchSource
+      ? ` source="${proof.deepResearchSource.replace(/["\r\n]/g, " ").trim().slice(0, 80)}"`
+      : "")
   );
 }

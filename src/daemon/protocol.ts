@@ -109,6 +109,8 @@ export interface AskRequest {
   web?: boolean;
   deepResearch?: boolean;
   connector?: string;
+  /** App attached as a native Deep Research turn's source (P-035 2026-12-13). */
+  deepResearchSource?: string;
   images?: string[];
   conversationId?: string;
   /** ChatGPT Project id (`g-p-...`) for new conversations. */

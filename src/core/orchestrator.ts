@@ -49,6 +49,13 @@ export interface AskOptions {
   deepResearch?: boolean;
   /** Exact ChatGPT connector/app name to select before sending. */
   connector?: string;
+  /**
+   * P-035 2026-12-13: an app attached to a native Deep Research turn as its
+   * source (Deep Research calls the app's read-only search/fetch tools). Only
+   * valid with `deepResearch`; it is not the planning `connector` (no
+   * per-turn retrieval ledger: the app's server charges its own hourly budget).
+   */
+  deepResearchSource?: string;
   images?: string[];
   /** Resume a previous conversation by its chatgpt.com UUID. */
   conversationId?: string;
@@ -332,6 +339,9 @@ function runAskInner(
       if (opts.deepResearch && opts.connector !== undefined) {
         throw new Error("native Deep Research and connectors are mutually exclusive");
       }
+      if (opts.deepResearchSource !== undefined && (!opts.deepResearch || opts.deepResearchSource.trim() === "")) {
+        throw new Error("a Deep Research source needs native Deep Research and a non-empty app name");
+      }
       const page = session.page;
       const debug = process.env.CGPRO_DEBUG === "1";
       const log = (m: string): void => {
@@ -404,6 +414,14 @@ function runAskInner(
           nativeChipPreSubmit = true;
           await setDeepResearch(page, true);
           emitter.push({ type: "tool", name: "deep-research-selected" });
+          if (opts.deepResearchSource !== undefined) {
+            // Deep Research first, then the app: in this order the composer
+            // keeps both selections (P-045 read of lane 9255, 13 Dec 13:30).
+            log(`setConnector ${opts.deepResearchSource} (Deep Research source)…`);
+            await setConnector(page, opts.deepResearchSource);
+            ownedConnector = opts.deepResearchSource.trim();
+            emitter.push({ type: "tool", name: "deep-research-source-selected", meta: { connector: ownedConnector } });
+          }
         } else {
           // P-035 2026-10-03 G3-B. Live intelli: ChatGPT keeps a native Deep
           // Research chip in the home composer across restarts. An ordinary turn
@@ -464,6 +482,7 @@ function runAskInner(
                   model: selection.model,
                   power: selection.power,
                   deepResearch: opts.deepResearch === true,
+                  deepResearchSource: opts.deepResearchSource?.trim(),
                 }));
               }
             } catch (error) {
