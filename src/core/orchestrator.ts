@@ -413,16 +413,19 @@ function runAskInner(
           await clearComposer(page);
           log("setDeepResearch true…");
           nativeChipPreSubmit = true;
-          await setDeepResearch(page, true);
-          emitter.push({ type: "tool", name: "deep-research-selected" });
           if (opts.deepResearchSource !== undefined) {
-            // Deep Research first, then the app: in this order the composer
-            // keeps both selections (P-045 read of lane 9255, 13 Dec 13:30).
+            // App first, then Deep Research. Live 14:23: selecting the app by
+            // its @-mention AFTER Deep Research left only the app mention in
+            // the composer (atoms: one app-mention span, no deep-research), so
+            // the mention replaced the Deep Research selection. Deep Research
+            // is chosen from the '+' menu, which P-045 saw keep an app beside it.
             log(`setConnector ${opts.deepResearchSource} (Deep Research source)…`);
             await setConnector(page, opts.deepResearchSource);
             ownedConnector = opts.deepResearchSource.trim();
             emitter.push({ type: "tool", name: "deep-research-source-selected", meta: { connector: ownedConnector } });
           }
+          await setDeepResearch(page, true);
+          emitter.push({ type: "tool", name: "deep-research-selected" });
         } else {
           // P-035 2026-10-03 G3-B. Live intelli: ChatGPT keeps a native Deep
           // Research chip in the home composer across restarts. An ordinary turn
