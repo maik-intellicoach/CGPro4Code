@@ -469,6 +469,15 @@ describe("6 Pro maximum thinking admission", () => {
       .rejects.toThrow(/has "GPT-6 Sol" selected/);
   });
 
+  // P-035 2026-12-15: ChatGPT shortened "Default / Recommended set of models" to "Default".
+  it("accepts the checked shortened Default entry and refuses a named model below it", async () => {
+    const entries = ["Default", "GPT-6.3 Astra", "GPT-6.2 Sol", "GPT-6.1 Terra", "GPT-6 Luna"];
+    await expect(ensureProSixMaximum(setup({ effortLabel: "Pro", pickerEntries: entries, pickerCheckedIndex: 0 }).page))
+      .resolves.toEqual({ model: "Default", power: 4 });
+    await expect(ensureProSixMaximum(setup({ effortLabel: "Pro", pickerEntries: entries, pickerCheckedIndex: 2 }).page))
+      .rejects.toThrow(/has "GPT-6.2 Sol" selected/);
+  });
+
   it("refuses the renamed entry when the catalogue Pro model is a different one", async () => {
     fetchModels.mockResolvedValue([{ slug: "gpt-5-5-pro", title: "GPT-5.5 Pro" }]);
     const s = setup({ pickerEntries: ["GPT-6", "GPT-5.6 Sol"], pickerCheckedIndex: 0 });

@@ -410,7 +410,8 @@ const LOWER_EFFORT_LABELS = new Set(["high", "medium", "low", "instant", "minima
  */
 // P-035 2026-10-29, Maik D2 a: "Default / Recommended set of models" is the app's successor to `Latest`
 // (its entry text reads "Default" + "Recommended set of models", whitespace dropped by the match).
-const NEWEST_MODEL_SENTINELS = new Set(["latest", "defaultrecommendedsetofmodels"]);
+// P-035 2026-12-15: ChatGPT shortened the entry to "Default".
+const NEWEST_MODEL_SENTINELS = new Set(["latest", "defaultrecommendedsetofmodels", "default"]);
 
 /**
  * P-035 2026-10-08. The app renamed its `Latest` entry to the model's own name
