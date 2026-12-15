@@ -1841,8 +1841,7 @@ export async function setDeepResearch(page: Page, on = true): Promise<boolean> {
   // Project composers hydrate their tool menu asynchronously. A snapshot
   // taken immediately after opening the menu can falsely report no mode.
   await page.waitForTimeout(5_000);
-  const toggle = await requireSelector(page, SELECTORS.deepResearchToggle, "native Deep Research", 8_000)
-    .catch(() => null);
+  const toggle = await findDeepResearchToggle(page);
   if (!toggle) {
     const visible = await recordConnectorDiagnostics(page);
     await page.keyboard.press("Escape").catch(() => undefined);
@@ -2086,7 +2085,9 @@ async function readDeepResearchTooltip(page: Page, toggle: Locator): Promise<voi
  * preflight's home step (`goHome` + `waitForComposerHydrated`), then the tools
  * popover, then the row's text (and, G4-C, its hover tooltip when the text
  * names no count), then Escape and a check that the popover
- * closed. It never clicks the row, never types and never submits.
+ * closed. It never clicks the row and never submits; it types only into the
+ * '+' menu's own search (P-035 2026-12-15, `findDeepResearchToggle`), never
+ * into the composer.
  */
 export async function readDeepResearchQuota(page: Page): Promise<DeepResearchQuota> {
   await goHome(page);
@@ -2094,8 +2095,7 @@ export async function readDeepResearchQuota(page: Page): Promise<DeepResearchQuo
   if (!(await openComposerToolsPopover(page))) {
     throw new Error("ChatGPT composer tools popover is unavailable");
   }
-  const toggle = await requireSelector(page, SELECTORS.deepResearchToggle, "native Deep Research", 8_000)
-    .catch(() => null);
+  const toggle = await findDeepResearchToggle(page);
   if (!toggle) {
     await page.keyboard.press("Escape").catch(() => undefined);
     throw new Error("ChatGPT native Deep Research is not exposed in the composer tool picker");
@@ -2108,6 +2108,68 @@ export async function readDeepResearchQuota(page: Page): Promise<DeepResearchQuo
   }
   if (!read) throw new Error("ChatGPT native Deep Research row could not be read");
   return deepResearchQuota();
+}
+
+/**
+ * P-035 2026-12-15. The query typed into the '+' menu search. Lowercase on
+ * purpose: `SELECTORS.deepResearchToggle`'s span entry is the case-sensitive
+ * `:text-is("Deep research")`, so a menu that echoes the typed query in a span
+ * can never be mistaken for the result row.
+ */
+const DEEP_RESEARCH_MENU_QUERY = "deep research";
+
+/**
+ * P-035 2026-12-15. Resolve the Deep research row in the open '+' menu.
+ *
+ * Live 01:12Z: the menu now opens on a short suggestion list (model, files,
+ * Web search, a few apps) and native Deep Research (app id
+ * `connector_openai_deep_research`) is reached only through the menu's search,
+ * the same way installed connectors are (`selectConnectorFromPlusMenu`). So
+ * when the row is absent, search for it and wait once more; still absent is
+ * the caller's fail-closed error, as before.
+ */
+async function findDeepResearchToggle(page: Page): Promise<Locator | null> {
+  const toggle = await requireSelector(page, SELECTORS.deepResearchToggle, "native Deep Research", 8_000)
+    .catch(() => null);
+  if (toggle) return toggle;
+  if (!(await searchPlusMenuForDeepResearch(page))) return null;
+  await page.waitForTimeout(300);
+  return requireSelector(page, SELECTORS.deepResearchToggle, "native Deep Research", 8_000).catch(() => null);
+}
+
+/**
+ * P-035 2026-12-15. Type the Deep research query into the open '+' menu, never
+ * into the composer. Mirrors `selectConnectorFromPlusMenu`: fill the menu's
+ * search box (`pluginSearchBox`, which already excludes the composer), else,
+ * on the command-menu build with no textbox, type at the focused menu root.
+ * That keyboard route first proves the focused element sits inside an open
+ * picker and in no composer; any other focus (composer, body, elsewhere)
+ * types nothing. Returns whether the query was entered. Never throws.
+ */
+async function searchPlusMenuForDeepResearch(page: Page): Promise<boolean> {
+  try {
+    const box = await pluginSearchBox(page);
+    if (box) {
+      await box.fill(DEEP_RESEARCH_MENU_QUERY);
+    } else {
+      const focus = await page.evaluate(({ composerSelector, pickerSelector }) => {
+        const active = document.activeElement as HTMLElement | null;
+        if (!active || active === document.body) return "none";
+        const composers = Array.from(document.querySelectorAll<HTMLElement>(composerSelector));
+        if (composers.some(composer => composer === active || composer.contains(active))) return "composer";
+        return active.closest(pickerSelector) !== null ? "menu" : "other";
+      }, { composerSelector: joinSelectors(SELECTORS.composer), pickerSelector: OPEN_PICKER_SELECTOR });
+      if (focus !== "menu") {
+        console.error(`[cgpro:deep-research] plus-menu search skipped focus=${String(focus)}`);
+        return false;
+      }
+      await page.keyboard.type(DEEP_RESEARCH_MENU_QUERY);
+    }
+    console.error(`[cgpro:deep-research] plus-menu search route=${box ? "search-box" : "menu-root"}`);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 async function openComposerToolsPopover(page: Page): Promise<boolean> {
@@ -4403,6 +4465,8 @@ export async function sendPrompt(
   if (!clicked && !cancelled?.()) {
     // The final model check moves focus into a menu. Re-resolve the composer
     // before the keyboard fallback instead of pressing Enter on that menu.
+    // P-035 2026-12-15: Enter under the Pro usage notice is eaten the same way.
+    await dismissProUsageNotice(page);
     const currentComposer = await requireSelector(page, SELECTORS.composer, "composer");
     try {
       await focusComposer(page, currentComposer);
@@ -5357,17 +5421,84 @@ const SEND_CLICK_MAX_ATTEMPTS = Math.max(1, Number(process.env.CGPRO_SEND_CLICK_
 async function clickSendButtonWithRetries(page: Page, cancelled?: () => boolean): Promise<boolean> {
   for (let attempt = 0; attempt < SEND_CLICK_MAX_ATTEMPTS; attempt++) {
     if (cancelled?.()) return false;
+    // P-035 2026-12-15: a known one-time notice over the composer eats the click.
+    await dismissProUsageNotice(page);
     const send = await waitForEnabledSendButton(page);
     if (!send) return false;
     if (cancelled?.()) return false;
     try {
       await send.click({ timeout: 4_000 });
-      return true;
     } catch {
-      // Stale/intercepted click — re-resolve and retry.
+      // Stale/intercepted click — dismiss the known notice, re-resolve and retry.
+      await dismissProUsageNotice(page);
+      continue;
     }
+    // The notice may also be raised BY the send click, holding the turn. Only
+    // when it was there and dismissed is the send re-checked: a still-enabled
+    // send button means nothing was submitted, so the loop clicks again.
+    await page.waitForTimeout(PRO_USAGE_NOTICE_SETTLE_MS);
+    if (!(await dismissProUsageNotice(page))) return true;
+    if (!(await sendButtonStillEnabled(page))) return true;
+    console.error("[cgpro:notice] pro-usage-notice held the send; clicking send again");
   }
   return false;
+}
+
+/**
+ * P-035 2026-12-15. Live 01:11Z (`submitted_turn_not_rendered msgs=0/0`): the
+ * composer still held the whole prompt, the connector chip and "6.3 Astra Pro"
+ * under ChatGPT's one-time informational modal "Pro consumes usage faster"
+ * ("Adjust effort" / "Got it" / X). The send click never reached the button,
+ * no turn rendered and the 180 s wait failed.
+ *
+ * A narrow, named handler for exactly that notice: a visible dialog or popover
+ * whose text contains the notice title, and inside it exactly one button whose
+ * whole label is "Got it". That button is clicked through Playwright (never
+ * "Adjust effort", never X, never any other control). Any other dialog is left
+ * alone, so unknown dialogs stay fail-closed as before. Returns whether the
+ * notice was dismissed. Never throws: it may never replace the send path's own
+ * outcome.
+ */
+const PRO_USAGE_NOTICE_CONTAINER =
+  '[role="dialog"], [role="alertdialog"], [aria-modal="true"], [data-radix-popper-content-wrapper]';
+const PRO_USAGE_NOTICE_TEXT = "Pro consumes usage faster";
+const PRO_USAGE_NOTICE_BUTTON = /^\s*Got it\s*$/;
+/** How long a notice raised by the send click itself may take to mount. */
+const PRO_USAGE_NOTICE_SETTLE_MS = 500;
+
+export async function dismissProUsageNotice(page: Page): Promise<boolean> {
+  try {
+    const notices = page.locator(PRO_USAGE_NOTICE_CONTAINER).filter({ hasText: PRO_USAGE_NOTICE_TEXT });
+    const count = await notices.count();
+    for (let i = 0; i < count; i++) {
+      const notice = notices.nth(i);
+      if (!(await notice.isVisible().catch(() => false))) continue;
+      const gotIt = notice.locator("button").filter({ hasText: PRO_USAGE_NOTICE_BUTTON });
+      if ((await gotIt.count().catch(() => 0)) !== 1) continue;
+      if (!(await gotIt.isVisible().catch(() => false))) continue;
+      await gotIt.click({ timeout: 3_000 });
+      console.error("[cgpro:notice] dismissed pro-usage-notice");
+      await page.waitForTimeout(300);
+      return true;
+    }
+  } catch {
+    // Unreadable page or a click that failed: report "not dismissed".
+  }
+  return false;
+}
+
+/** Whether an enabled send button is still on the page (the prompt was not submitted). */
+async function sendButtonStillEnabled(page: Page): Promise<boolean> {
+  let send: Locator | null = null;
+  try {
+    send = await firstResolved(page, SELECTORS.sendButton);
+  } catch {
+    return false;
+  }
+  if (!send) return false;
+  const disabled = await send.getAttribute("disabled").catch(() => null);
+  const ariaDisabled = await send.getAttribute("aria-disabled").catch(() => null);
+  return disabled === null && ariaDisabled !== "true";
 }
 
 async function waitForEnabledSendButton(page: Page): Promise<Locator | null> {

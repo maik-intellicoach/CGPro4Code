@@ -50,6 +50,15 @@ function scenario(options: {
   mentionRemovedAfter?: number;
   /** G4-C: the hover tooltip's text; absent or null: no tooltip appears. */
   tooltip?: string | null;
+  /**
+   * P-035 2026-12-15: the row appears only once "deep research" is searched in
+   * the '+' menu (live 01:12Z: the menu opens on a short suggestion list).
+   */
+  searchOnly?: boolean;
+  /** The menu renders a fillable search box; otherwise keys go to the focused element. */
+  searchBox?: boolean;
+  /** Where focus sits when the menu-root route would type. */
+  focus?: "menu" | "composer" | "none" | "other";
 } = {}) {
   let mentionPresent = options.mentionRemovedAfter !== undefined;
   let caretPlaced = false;
@@ -59,6 +68,13 @@ function scenario(options: {
   const exposed = options.exposed ?? true;
   const clickSticks = options.clickSticks ?? true;
   const effortExposed = options.effortExposed ?? true;
+  let searched = "";
+  let composerTyped = "";
+  const rowVisible = () => exposed && (!options.searchOnly || /deep research/i.test(searched));
+  const searchBox = {
+    getAttribute: vi.fn(async (name: string) => (name === "placeholder" ? "Search" : null)),
+    fill: vi.fn(async (value: string) => { searched = value; }),
+  };
 
   const plus = {
     getAttribute: vi.fn(async (name: string) =>
@@ -106,9 +122,19 @@ function scenario(options: {
           if (backspaces >= (options.mentionRemovedAfter ?? Infinity)) mentionPresent = false;
         } else popoverOpen = false;
       }),
+      // P-035 2026-12-15: keys reach the menu only when focus is in it.
+      type: vi.fn(async (text: string) => {
+        if ((options.focus ?? "menu") === "menu") searched += text;
+        else composerTyped += text;
+      }),
     },
     waitForTimeout: vi.fn(async () => {}),
     locator: vi.fn((selector: string) => {
+      // P-035 2026-12-15: the '+' menu search box lookup (`pluginSearchBox`).
+      if (selector.startsWith('input:not([type="file"])')) {
+        const count = options.searchBox && popoverOpen ? 1 : 0;
+        return { count: vi.fn(async () => count), nth: vi.fn(() => searchBox) };
+      }
       if (selector !== joinSelectors(SELECTORS.connectorDiagnosticLabels)) {
         throw new Error(`Unexpected diagnostic selector: ${selector}`);
       }
@@ -125,6 +151,8 @@ function scenario(options: {
         if (mentionPresent && (arg as { placeCaret: boolean }).placeCaret) caretPlaced = true;
         return mentionPresent;
       }
+      // P-035 2026-12-15: where focus sits before the menu-root search types.
+      if (keys.includes("pickerSelector")) return options.focus ?? "menu";
       if (keys.includes("selectedSelector")) return "row=\"6Pro\" menus=1 menuItems=[] sliders=[4/4]";
       return { entries: options.pickerEntries ?? ["Latest", "GPT-5.6 Sol"], checkedIndex: 0 };
     }),
@@ -134,7 +162,7 @@ function scenario(options: {
     if (name === "native Deep Research") {
       const rowFound = !options.flatListOnly || selectors.some((selector) =>
         selector === 'button[data-list-navigation-item]:has-text("Deep research")');
-      if (popoverOpen && exposed && rowFound) return toggle;
+      if (popoverOpen && rowVisible() && rowFound) return toggle;
       throw new Error("native mode unavailable");
     }
     if (name === "selected native Deep Research") {
@@ -160,12 +188,17 @@ function scenario(options: {
       return selected && options.chipExposed !== false && !popoverOpen ? toggle : null;
     }
     if (!selectors || selectors.some((selector) => selector.includes("Deep research"))) {
-      return popoverOpen && exposed ? toggle : null;
+      return popoverOpen && rowVisible() ? toggle : null;
     }
     return null;
   });
 
-  return { page, plus, toggle, effort, mentionPresent: () => mentionPresent };
+  return {
+    page, plus, toggle, effort, searchBox,
+    mentionPresent: () => mentionPresent,
+    searched: () => searched,
+    composerTyped: () => composerTyped,
+  };
 }
 
 beforeEach(() => {
@@ -200,7 +233,9 @@ describe("native Deep Research selection", () => {
       await expect(setDeepResearch(test.page, true)).rejects.toThrow(
         `not exposed in the composer tool picker; visible entries=${JSON.stringify(labels)}`,
       );
-      expect(test.page.locator).toHaveBeenCalledTimes(1);
+      // One diagnostic read; the other lookup is the '+' menu search box.
+      expect((test.page.locator as ReturnType<typeof vi.fn>).mock.calls
+        .filter(([selector]) => selector === joinSelectors(SELECTORS.connectorDiagnosticLabels))).toHaveLength(1);
       expect(test.page.screenshot).not.toHaveBeenCalled();
       expect(log.mock.calls.flat().join(" ")).not.toContain("deep-research-nodes");
     } finally {
@@ -638,5 +673,88 @@ describe("native Deep Research selection", () => {
       attributes["app-mention-path"] = "canva";
       expect(run(false)).toBe(false);
     });
+  });
+});
+
+// P-035 2026-12-15. Live 01:12Z: the '+' menu opens on a short suggestion list
+// and native Deep Research is reached only through the menu's search.
+describe("native Deep Research via the '+' menu search (P-035 2026-12-15)", () => {
+  it("fills the menu search box with the query, then selects the row and verifies the chip", async () => {
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const test = scenario({ searchOnly: true, searchBox: true });
+
+      await expect(setDeepResearch(test.page, true)).resolves.toBe(true);
+
+      expect(test.searchBox.fill).toHaveBeenCalledWith("deep research");
+      expect(test.page.keyboard.type).not.toHaveBeenCalled();
+      expect(test.toggle.click).toHaveBeenCalledTimes(1);
+      expect(requireSelector).toHaveBeenCalledWith(
+        test.page, SELECTORS.deepResearchSelected, "selected native Deep Research", 8_000,
+      );
+      expect(log.mock.calls.flat()).toContain("[cgpro:deep-research] plus-menu search route=search-box");
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  it("types at the menu root when there is no search box and focus is inside the open menu", async () => {
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const test = scenario({ searchOnly: true, focus: "menu" });
+
+      await expect(setDeepResearch(test.page, true)).resolves.toBe(true);
+
+      expect(test.page.keyboard.type).toHaveBeenCalledWith("deep research");
+      expect(test.composerTyped()).toBe("");
+      expect(test.toggle.click).toHaveBeenCalledTimes(1);
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  it.each(["composer", "none", "other"] as const)(
+    "types nothing and fails closed when focus is %s, never writing into the composer",
+    async (focus) => {
+      const log = vi.spyOn(console, "error").mockImplementation(() => {});
+      try {
+        const test = scenario({ searchOnly: true, focus });
+
+        await expect(setDeepResearch(test.page, true)).rejects.toThrow(
+          "ChatGPT native Deep Research is not exposed in the composer tool picker",
+        );
+
+        expect(test.page.keyboard.type).not.toHaveBeenCalled();
+        expect(test.composerTyped()).toBe("");
+        expect(test.toggle.click).not.toHaveBeenCalled();
+        expect(log.mock.calls.flat()).toContain(`[cgpro:deep-research] plus-menu search skipped focus=${focus}`);
+      } finally {
+        log.mockRestore();
+      }
+    },
+  );
+
+  it("still fails closed when the search finds no Deep research row", async () => {
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const test = scenario({ exposed: false, searchBox: true });
+
+      await expect(setDeepResearch(test.page, true)).rejects.toThrow(
+        "ChatGPT native Deep Research is not exposed in the composer tool picker",
+      );
+      expect(test.searchBox.fill).toHaveBeenCalledWith("deep research");
+      expect(test.toggle.click).not.toHaveBeenCalled();
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  it("does not search when the row is already in the suggestion list", async () => {
+    const test = scenario({ searchBox: true });
+
+    await expect(setDeepResearch(test.page, true)).resolves.toBe(true);
+
+    expect(test.searchBox.fill).not.toHaveBeenCalled();
+    expect(test.page.keyboard.type).not.toHaveBeenCalled();
   });
 });

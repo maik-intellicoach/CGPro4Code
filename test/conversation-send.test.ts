@@ -22,7 +22,7 @@ process.env.CGPRO_SEND_CLICK_ATTEMPTS = "2";
 // for, which is also the fallback that still has to work (P-035 2026-09-18).
 process.env.CGPRO_SKIP_COMPOSER_PASTE = "1";
 
-const { sendPrompt, composerHoldsPrompt } = await import("../src/browser/conversation.js");
+const { sendPrompt, composerHoldsPrompt, dismissProUsageNotice } = await import("../src/browser/conversation.js");
 const { PreSubmitInteractionError } = await import("../src/errors.js");
 
 // What the fake composer currently holds. sendPrompt reads the composer back to
@@ -457,5 +457,118 @@ describe("composerHoldsPrompt (P-035 2026-09-17)", () => {
   it("falls back to the length floor when the prompt has no invariant token", () => {
     expect(composerHoldsPrompt("hi there", "hi there")).toBe(true);
     expect(composerHoldsPrompt("hi", "hi there ok fine yes no")).toBe(false);
+  });
+});
+
+// P-035 2026-12-15. Live 01:11Z: ChatGPT's one-time "Pro consumes usage
+// faster" modal ("Adjust effort" / "Got it" / X) sat over the composer, the
+// send click never landed and the turn failed `submitted_turn_not_rendered`.
+describe("Pro usage notice before and after the send click (P-035 2026-12-15)", () => {
+  const NOTICE_TITLE = "Pro consumes usage faster";
+  const NOTICE_BODY =
+    "Pro thinks more to help with challenging tasks, so you may reach your usage limit sooner.";
+
+  /**
+   * One fake dialog on the page. `filter({ hasText })` behaves like Playwright's
+   * (case-insensitive substring for a string, regex test for a RegExp), so the
+   * handler's own selectors decide what is matched.
+   */
+  function withDialog(page: Page, dialog: { text: string; buttons: string[]; open: boolean }) {
+    const clicked: string[] = [];
+    const matches = (text: string, hasText: string | RegExp) =>
+      typeof hasText === "string" ? text.toLowerCase().includes(hasText.toLowerCase()) : hasText.test(text);
+    (page as unknown as { locator: unknown }).locator = vi.fn((selector: string) => {
+      if (!selector.includes('[role="dialog"]')) return { count: async () => 0 };
+      return {
+        filter: ({ hasText }: { hasText: string | RegExp }) => ({
+          count: async () => (dialog.open && matches(`${dialog.text} ${dialog.buttons.join(" ")}`, hasText) ? 1 : 0),
+          nth: () => ({
+            isVisible: async () => dialog.open,
+            locator: (inner: string) => ({
+              filter: ({ hasText: label }: { hasText: string | RegExp }) => {
+                const hits = inner === "button" ? dialog.buttons.filter(button => matches(button, label)) : [];
+                return {
+                  count: async () => hits.length,
+                  isVisible: async () => hits.length > 0,
+                  click: async () => {
+                    clicked.push(...hits);
+                    if (hits.includes("Got it")) dialog.open = false;
+                  },
+                };
+              },
+            }),
+          }),
+        }),
+      };
+    });
+    return clicked;
+  }
+
+  it("dismisses the notice with exactly its Got it button before the send click, so the send lands", async () => {
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const page = fakePage();
+      const dialog = { text: `${NOTICE_TITLE} ${NOTICE_BODY}`, buttons: ["Adjust effort", "Got it"], open: true };
+      const clicked = withDialog(page, dialog);
+      // The modal intercepts the send click while it is open.
+      const click = vi.fn(async () => { if (dialog.open) throw new Error("intercepts pointer events"); });
+      firstResolved.mockImplementation(async () => fakeLocator({ click }));
+
+      await sendPrompt(page, "hello");
+
+      expect(clicked).toEqual(["Got it"]);
+      expect(click).toHaveBeenCalledTimes(1);
+      expect(page.keyboard.press).not.toHaveBeenCalledWith("Enter");
+      expect(log.mock.calls.flat()).toContain("[cgpro:notice] dismissed pro-usage-notice");
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  it("clicks send again when the send click itself raised the notice and nothing was submitted", async () => {
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const page = fakePage();
+      const dialog = { text: `${NOTICE_TITLE} ${NOTICE_BODY}`, buttons: ["Adjust effort", "Got it"], open: false };
+      const clicked = withDialog(page, dialog);
+      let raised = false;
+      const click = vi.fn(async () => {
+        // The first click raises the one-time notice and submits nothing.
+        if (!raised) { raised = true; dialog.open = true; }
+      });
+      firstResolved.mockImplementation(async () => fakeLocator({ click }));
+
+      await sendPrompt(page, "hello");
+
+      expect(clicked).toEqual(["Got it"]);
+      expect(click).toHaveBeenCalledTimes(2);
+      expect(page.keyboard.press).not.toHaveBeenCalledWith("Enter");
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  it("leaves an unknown dialog alone, even one with a Got it button (fail-closed as before)", async () => {
+    const page = fakePage();
+    const dialog = { text: "Something else entirely", buttons: ["Got it"], open: true };
+    const clicked = withDialog(page, dialog);
+
+    await expect(dismissProUsageNotice(page)).resolves.toBe(false);
+    expect(clicked).toEqual([]);
+  });
+
+  it("never clicks Adjust effort or anything else when the notice has no Got it button", async () => {
+    const page = fakePage();
+    const dialog = { text: `${NOTICE_TITLE} ${NOTICE_BODY}`, buttons: ["Adjust effort", "Close"], open: true };
+    const clicked = withDialog(page, dialog);
+
+    await expect(dismissProUsageNotice(page)).resolves.toBe(false);
+    expect(clicked).toEqual([]);
+  });
+
+  it("is a no-op on a page without the notice and never throws on an unreadable page", async () => {
+    await expect(dismissProUsageNotice(fakePage())).resolves.toBe(false);
+    const broken = { locator: () => { throw new Error("page closed"); } } as unknown as Page;
+    await expect(dismissProUsageNotice(broken)).resolves.toBe(false);
   });
 });
