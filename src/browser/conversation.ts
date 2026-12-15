@@ -1798,8 +1798,20 @@ export async function setWebSearch(page: Page, on: boolean): Promise<boolean> {
  * then fails closed unless the native radio is observably selected.
  */
 export async function setDeepResearch(page: Page, on = true): Promise<boolean> {
+  // P-035 2026-12-15 round 4: set once this call switched the surface to Chat.
+  let chatMode = false;
   const verifyMaximum = async (): Promise<void> => {
-    await ensureProSixMaximum(page);
+    try {
+      await ensureProSixMaximum(page);
+    } catch (error) {
+      // The gate is unchanged; in Chat mode its refusal names itself, so the
+      // stop reads as a decision (DR in Chat mode vs the Pro maximum gate).
+      if (chatMode && error instanceof Error) {
+        error.message = `Deep Research in Chat mode failed the Pro maximum gate (ensureProSixMaximum): ${error.message}`;
+        console.error("[cgpro:deep-research] mode=chat gate=pro-maximum failed");
+      }
+      throw error;
+    }
   };
 
   // P-035 2026-10-03 G3-B (sixth run). Live intelli: the persisted mode can
@@ -1842,7 +1854,7 @@ export async function setDeepResearch(page: Page, on = true): Promise<boolean> {
   // Project composers hydrate their tool menu asynchronously. A snapshot
   // taken immediately after opening the menu can falsely report no mode.
   await page.waitForTimeout(5_000);
-  const { toggle, typedQuery } = await findDeepResearchToggle(page);
+  let { toggle, typedQuery } = await findDeepResearchToggle(page);
   // P-035 2026-12-15 (rounds 2-3). A query typed into the composer is removed
   // on every exit below, success or not, before anything else reads the draft.
   const removeQuery = async (): Promise<void> => {
@@ -1853,7 +1865,26 @@ export async function setDeepResearch(page: Page, on = true): Promise<boolean> {
     await page.keyboard.press("Escape").catch(() => undefined);
     await removeQuery();
     const detail = visible.length > 0 ? `; visible entries=${JSON.stringify(visible)}` : "";
-    throw new Error(`ChatGPT native Deep Research is not exposed in the composer tool picker${detail}`);
+    const notExposed = `ChatGPT native Deep Research is not exposed in the composer tool picker${detail}`;
+    if (!on) throw new Error(notExposed);
+    // P-035 2026-12-15 round 4: Deep Research may exist only on the Chat
+    // surface. Switch to it (or map the header and model menus and stop),
+    // then look again through the same routes.
+    await enterChatModeForDeepResearch(page, notExposed, true);
+    chatMode = true;
+    if (!(await openComposerToolsPopover(page))) {
+      throw new Error("ChatGPT native Deep Research picker is unavailable after switching to Chat mode");
+    }
+    await page.waitForTimeout(2_000);
+    ({ toggle, typedQuery } = await findDeepResearchToggle(page));
+    if (!toggle) {
+      const chatVisible = await recordConnectorDiagnostics(page);
+      await page.keyboard.press("Escape").catch(() => undefined);
+      await removeQuery();
+      const chatDetail = chatVisible.length > 0 ? `; visible entries=${JSON.stringify(chatVisible)}` : "";
+      throw new Error(`ChatGPT native Deep Research is not exposed in the composer tool picker in Chat mode${chatDetail}`);
+    }
+    console.error("[cgpro:deep-research] mode=chat row=found");
   }
   // P-035 2026-10-03 G4-A. Read the row's remaining counter before it is
   // touched. Text only: the read never clicks and never changes the selection.
@@ -2110,6 +2141,11 @@ export async function readDeepResearchQuota(page: Page): Promise<DeepResearchQuo
   if (!toggle) {
     await page.keyboard.press("Escape").catch(() => undefined);
     if (typedQuery !== null) await removeComposerDeepResearchQuery(page, typedQuery);
+    // P-035 2026-12-15 round 4: the idle read never switches surfaces; it
+    // only reports whether a Chat/Work control exists, or maps the menus.
+    await enterChatModeForDeepResearch(
+      page, "ChatGPT native Deep Research is not exposed in the composer tool picker", false,
+    );
     throw new Error("ChatGPT native Deep Research is not exposed in the composer tool picker");
   }
   const read = await readDeepResearchRow(page, toggle);
@@ -2192,20 +2228,28 @@ const DEEP_RESEARCH_SCROLL_WAIT_MS = 1_500;
 async function scrollPickerForDeepResearch(page: Page): Promise<Locator | null> {
   const pickers = page.locator(OPEN_PICKER_SELECTOR);
   for (let step = 0; step < DEEP_RESEARCH_SCROLL_STEPS; step += 1) {
+    // Round 4 (live 10:33: picker 378/378, inner scroller 432/360): the
+    // element scrolled is the picker's MOST scrollable element, itself or a
+    // descendant, that still has room below; each step is logged.
     const moved = await pickers.evaluateAll((elements, composerSelector) => {
       const composers = Array.from(document.querySelectorAll(composerSelector));
       for (const picker of elements) {
         if (picker.getClientRects().length === 0 || composers.some(composer => composer.contains(picker))) continue;
         const scroller = [picker, ...Array.from(picker.querySelectorAll("*"))]
-          .find(element => element.scrollHeight > element.clientHeight + 4
-            && element.scrollTop + element.clientHeight < element.scrollHeight - 1) as HTMLElement | undefined;
+          .filter(element => element.scrollHeight > element.clientHeight + 4
+            && element.scrollTop + element.clientHeight < element.scrollHeight - 1)
+          .sort((a, b) => (b.scrollHeight - b.clientHeight) - (a.scrollHeight - a.clientHeight))[0] as HTMLElement | undefined;
         if (!scroller) continue;
         scroller.scrollTop += Math.max(40, Math.floor(scroller.clientHeight * 0.8));
-        return true;
+        return `${scroller.tagName.toLowerCase()} top=${Math.round(scroller.scrollTop)} height=${scroller.scrollHeight}/${scroller.clientHeight}`;
       }
-      return false;
-    }, joinSelectors(SELECTORS.composer)).catch(() => false);
-    if (!moved) return null;
+      return null;
+    }, joinSelectors(SELECTORS.composer)).catch(() => null);
+    if (!moved) {
+      console.error(`[cgpro:deep-research] scroll ${step === 0 ? "none-scrollable" : `end steps=${step}`}`);
+      return null;
+    }
+    console.error(`[cgpro:deep-research] scroll step=${step + 1} ${moved}`);
     await page.waitForTimeout(250);
     const toggle = await requireSelector(
       page, SELECTORS.deepResearchToggle, "native Deep Research", DEEP_RESEARCH_SCROLL_WAIT_MS,
@@ -2312,11 +2356,7 @@ async function selectDeepResearchByMention(page: Page): Promise<DeepResearchLook
     let option: Locator | null = null;
     try {
       await page.keyboard.type(query);
-      option = await waitForComposerTool(page, "Deep research", DEEP_RESEARCH_MENTION_WAIT_MS, "exclude");
-      if (!option) {
-        const byId = page.locator(deepResearchMentionById()).first();
-        if (await byId.isVisible().catch(() => false)) option = byId;
-      }
+      option = await waitForDeepResearchMentionOption(page);
     } catch {
       option = null;
     }
@@ -2327,6 +2367,169 @@ async function selectDeepResearchByMention(page: Page): Promise<DeepResearchLook
     await removeComposerDeepResearchQuery(page, query);
   }
   return { toggle: null, typedQuery: null };
+}
+
+/** Picker rows a mention option may be, scoped to an open picker. */
+const MENTION_ROW_SELECTOR =
+  '[role="option"], [role="menuitem"], [role="menuitemradio"], button, [data-list-navigation-item]';
+/** Any attribute (name or value) on a row or inside it that marks a file. */
+const FILE_ROW_HINT = /file|attachment|document|upload|\.(?:pdf|docx?|md|txt|csv|xlsx?|pptx?)\b/i;
+
+/**
+ * P-035 2026-12-15 round 4. Live 10:35: `@deep` opened a FILE picker
+ * ("Deep Research report(1)"), which must never be clicked. A mention option
+ * counts only when it carries the app id `connector_openai_deep_research`
+ * inside an open picker, or when its whole text is exactly "Deep research"
+ * (case-sensitive) and no attribute on it or inside it names a file. Polled
+ * up to 5 s. Read-only.
+ */
+async function waitForDeepResearchMentionOption(page: Page): Promise<Locator | null> {
+  const deadline = Date.now() + DEEP_RESEARCH_MENTION_WAIT_MS;
+  const rows = page.locator(OPEN_PICKER_SELECTOR.split(",")
+    .map(container => `${container.trim()} :is(${MENTION_ROW_SELECTOR})`).join(", "))
+    .filter({ hasText: /^\s*Deep research\s*$/ });
+  do {
+    const byId = page.locator(deepResearchMentionById()).first();
+    if (await byId.isVisible().catch(() => false)) return byId;
+    const count = await rows.count().catch(() => 0);
+    for (let i = 0; i < Math.min(count, 8); i += 1) {
+      const row = rows.nth(i);
+      if (!(await row.isVisible().catch(() => false))) continue;
+      const exactNonFile = await row.evaluate((element, hint) => {
+        if ((element.textContent ?? "").replace(/\s+/g, " ").trim() !== "Deep research") return false;
+        const matcher = new RegExp(hint, "i");
+        return ![element, ...Array.from(element.querySelectorAll("*"))].some(node =>
+          Array.from(node.attributes).some(attr => matcher.test(attr.name) || matcher.test(attr.value)));
+      }, FILE_ROW_HINT.source).catch(() => false);
+      if (exactNonFile) return row;
+    }
+    await page.waitForTimeout(250);
+  } while (Date.now() < deadline);
+  return null;
+}
+
+/** Selected-state attributes a segmented Chat/Work control may carry. */
+const CHAT_WORK_CANDIDATES = 'button, [role="tab"], [role="radio"]';
+/** The top-left "ChatGPT" header dropdown (mapping only, never a selection). */
+const HEADER_MENU_TRIGGER = [
+  'header button[data-testid="model-switcher-dropdown-button"]',
+  'header button[aria-label*="Model selector"]',
+  'header button:has-text("ChatGPT")',
+  'button[data-testid="model-switcher-dropdown-button"]',
+];
+/** Entries of whatever menu is open, for the mapping lines. */
+const OPEN_MENU_ENTRIES =
+  ':is([role="menu"], [role="listbox"], [data-radix-popper-content-wrapper]) '
+  + ':is([role="menuitem"], [role="menuitemradio"], [role="option"], button)';
+
+/**
+ * Round 4 (1). A visible element whose whole text is exactly "Chat" with an
+ * exact "Work" sibling (same parent, or one wrapper up), and whether Chat is
+ * the selected one. Read-only.
+ */
+async function chatWorkControl(page: Page): Promise<{ chat: Locator; selected: boolean } | null> {
+  const chats = page.locator(CHAT_WORK_CANDIDATES).filter({ hasText: /^\s*Chat\s*$/ });
+  const count = await chats.count().catch(() => 0);
+  for (let i = 0; i < Math.min(count, 8); i += 1) {
+    const chat = chats.nth(i);
+    if (!(await chat.isVisible().catch(() => false))) continue;
+    const state = await chat.evaluate((element, candidates) => {
+      const exact = (node: Element, text: string): boolean => (node.textContent ?? "").replace(/\s+/g, " ").trim() === text;
+      if (!exact(element, "Chat")) return null;
+      const scopes = [element.parentElement, element.parentElement?.parentElement].filter((node): node is HTMLElement => !!node);
+      const work = scopes.some(scope => Array.from(scope.querySelectorAll(candidates))
+        .some(node => node !== element && !node.contains(element) && exact(node, "Work")));
+      if (!work) return null;
+      const on = ["aria-checked", "aria-selected", "aria-pressed"].some(name => element.getAttribute(name) === "true")
+        || ["active", "checked", "on"].includes(element.getAttribute("data-state") ?? "");
+      return { selected: on };
+    }, CHAT_WORK_CANDIDATES).catch(() => null);
+    if (state) return { chat, selected: state.selected };
+  }
+  return null;
+}
+
+/** Round 4 (2). Open a menu, log its entries and a shot, Escape; never selects. */
+async function mapMenuForDeepResearch(page: Page, trigger: string[], label: "model-picker" | "header-menu"): Promise<string[]> {
+  const button = await firstResolved(page, trigger).catch(() => null);
+  if (!button) {
+    console.error(`[cgpro:deep-research] ${label} entries=none trigger=missing`);
+    return [];
+  }
+  let entries: string[] = [];
+  try {
+    await button.click({ timeout: 5_000 });
+    await page.waitForTimeout(500);
+    entries = (await page.locator(OPEN_MENU_ENTRIES).allInnerTexts().catch(() => [] as string[]))
+      .map(entry => entry.replace(/\s+/g, " ").trim()).filter(Boolean).slice(0, 30).map(entry => entry.slice(0, 80));
+    await logDeepResearchShot(page, `${label}-shot`);
+  } catch {
+    // An unopenable menu maps as empty.
+  } finally {
+    await page.keyboard.press("Escape").catch(() => undefined);
+    await page.waitForTimeout(300);
+  }
+  console.error(`[cgpro:deep-research] ${label} entries=${JSON.stringify(entries)}`);
+  return entries;
+}
+
+/**
+ * P-035 2026-12-15 round 4. Live 10:33-10:37: the '+' menu holds no Deep
+ * research row on the project page or at home, with or without search,
+ * scrolling or mentions. Reddit: it "only appears in chat mode (not work
+ * mode)". This morning's home page showed a Chat/Work segmented control with
+ * Chat selected and "6 Pro"; with "6.3 Astra Pro" it shows none.
+ *
+ * (1) A visible Chat/Work control with Chat not selected: when `allowSwitch`
+ *     (setDeepResearch, Deep Research asks only), shot, click exactly "Chat",
+ *     shot, prove Chat is selected and the page is still the same project
+ *     (project-binding gate), log `mode=chat route=toggle`. Without
+ *     `allowSwitch` (the idle quota read) nothing is clicked and it throws.
+ * (2) No control: a header shot, then the composer model picker and the
+ *     "ChatGPT" header dropdown are opened, their entries logged with a shot
+ *     each, and closed with Escape: nothing is selected. Then it throws
+ *     `notExposed` with those entries, for the map.
+ * Chat already selected: nothing left to switch, so it throws `notExposed`.
+ * Returns only after a proven switch.
+ */
+async function enterChatModeForDeepResearch(page: Page, notExposed: string, allowSwitch: boolean): Promise<void> {
+  const control = await chatWorkControl(page);
+  if (!control) {
+    await logDeepResearchShot(page, "header-shot");
+    const model = await mapMenuForDeepResearch(page, SELECTORS.thinkingPowerButton, "model-picker");
+    const header = await mapMenuForDeepResearch(page, HEADER_MENU_TRIGGER, "header-menu");
+    console.error("[cgpro:deep-research] mode=unknown control=none");
+    throw new Error(`${notExposed}; no Chat/Work control visible; model picker=${JSON.stringify(model)}; header menu=${JSON.stringify(header)}`);
+  }
+  if (control.selected) {
+    console.error("[cgpro:deep-research] mode=chat route=already");
+    throw new Error(`${notExposed}; Chat mode is already selected`);
+  }
+  if (!allowSwitch) {
+    console.error("[cgpro:deep-research] mode=work control=present switch=not-on-this-path");
+    throw new Error(`${notExposed}; Chat/Work control shows Work (this read does not switch modes)`);
+  }
+  const before = page.url();
+  await logDeepResearchShot(page, "mode-before-shot");
+  await control.chat.click({ timeout: 5_000 });
+  await page.waitForTimeout(1_000);
+  await logDeepResearchShot(page, "mode-after-shot");
+  const after = await chatWorkControl(page);
+  if (!after?.selected) {
+    throw new PreSubmitInteractionError(
+      "chat_surface_unconfirmed",
+      "model_verification",
+      "ChatGPT Chat mode could not be confirmed for Deep Research before submission",
+    );
+  }
+  const project = (url: string): string | null => url.match(/\/g\/(g-p-[^/?#]+)/)?.[1] ?? null;
+  if (project(before) !== project(page.url())) {
+    console.error("[cgpro:deep-research] mode=chat gate=project-binding failed");
+    throw new Error(
+      "Deep Research in Chat mode failed the project-binding gate: switching to Chat changed the project page; refusing to submit",
+    );
+  }
+  console.error("[cgpro:deep-research] mode=chat route=toggle");
 }
 
 /** Non-editable composer atoms (chips, pills, mentions): never user text. */
@@ -2404,7 +2607,7 @@ async function removeComposerDeepResearchQuery(page: Page, typed: string): Promi
 }
 
 /** Round 3: a screenshot into the daemon's `failures/` dir, path logged under `label`. */
-async function logDeepResearchShot(page: Page, label: "menu-shot" | "mention-shot"): Promise<void> {
+async function logDeepResearchShot(page: Page, label: string): Promise<void> {
   console.error(`[cgpro:deep-research] ${label}=${await captureFailureShot(page)}`);
 }
 

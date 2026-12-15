@@ -71,6 +71,18 @@ function scenario(options: {
   mention?: "$deep" | "@deep";
   /** Round 3 (C): the option is found only by its app data-id, not its label. */
   mentionById?: boolean;
+  /** Round 4: the exact "Deep research" mention row is really a file row. */
+  mentionIsFile?: boolean;
+  /** Round 4: a Chat/Work segmented control is visible. */
+  chatWork?: boolean;
+  /** Round 4: Chat is already the selected surface. */
+  chatInitiallySelected?: boolean;
+  /** Round 4: the Deep research row appears once Chat is selected. */
+  chatRevealsRow?: boolean;
+  /** Round 4: clicking Chat navigates away from the project page. */
+  chatLeavesProject?: boolean;
+  /** Round 4: entries of the menus the mapping opens. */
+  menuEntries?: string[];
   /** User text already in the composer (outside chips). */
   composerText?: string;
   /** The typed query survives every Backspace (cleanup must fail closed). */
@@ -88,8 +100,21 @@ function scenario(options: {
   let composerTyped = "";
   let rangeSelected = false;
   let scrolled = 0;
+  let chatSelected = options.chatInitiallySelected ?? false;
+  let url = "https://chatgpt.com/g/g-p-test/project";
   const rowVisible = () => exposed && (!options.searchOnly || /deep research/i.test(searched)
-    || (options.scrollToRow !== undefined && scrolled >= options.scrollToRow));
+    || (options.scrollToRow !== undefined && scrolled >= options.scrollToRow)
+    || (options.chatRevealsRow === true && chatSelected));
+  const chatButton = {
+    isVisible: vi.fn(async () => true),
+    evaluate: vi.fn(async () => ({ selected: chatSelected })),
+    click: vi.fn(async () => {
+      chatSelected = true;
+      if (options.chatLeavesProject) url = "https://chatgpt.com/";
+    }),
+  };
+  const modelTrigger = { click: vi.fn(async () => {}) };
+  const headerTrigger = { click: vi.fn(async () => {}) };
   const mentionShown = () => options.mention !== undefined && composerTyped === options.mention;
   const composerFake = { evaluate: vi.fn(async () => true) };
   // Round 3 (C): the mention option; choosing it turns the mode on and
@@ -161,6 +186,7 @@ function scenario(options: {
         else composerTyped += text;
       }),
     },
+    url: () => url,
     // With fake Date (round 3 mention misses), a wait moves the clock.
     waitForTimeout: vi.fn(async (ms: number) => { if (vi.isFakeTimers()) vi.setSystemTime(Date.now() + ms); }),
     locator: vi.fn((selector: string) => {
@@ -168,9 +194,9 @@ function scenario(options: {
       if (selector === OPEN_PICKER_SELECTOR) {
         return {
           evaluateAll: vi.fn(async () => {
-            if (options.scrollToRow === undefined || !popoverOpen || scrolled >= 10) return false;
+            if (options.scrollToRow === undefined || !popoverOpen || scrolled >= 10) return null;
             scrolled += 1;
-            return true;
+            return `div top=${scrolled * 288} height=432/360`;
           }),
         };
       }
@@ -183,6 +209,30 @@ function scenario(options: {
         };
       }
       if (selector.startsWith("[data-cgpro-pick=")) return mentionOption;
+      // Round 4: the Chat/Work control lookup.
+      if (selector === 'button, [role="tab"], [role="radio"]') {
+        return { filter: vi.fn(() => ({ count: vi.fn(async () => (options.chatWork ? 1 : 0)), nth: vi.fn(() => chatButton) })) };
+      }
+      // Round 4: the open menu entries the mapping reads.
+      if (selector.startsWith(':is([role="menu"]')) {
+        return { allInnerTexts: vi.fn(async () => options.menuEntries ?? []) };
+      }
+      // Round 4: strict mention rows (exact "Deep research", non-file).
+      if (selector.includes(':is([role="option"]')) {
+        const row = {
+          ...mentionOption,
+          evaluate: vi.fn(async (_fn: unknown, arg: unknown) =>
+            (typeof arg === "string" && arg.includes("attachment")
+              ? !options.mentionIsFile
+              : "Deep research 10 left") as unknown as boolean),
+        };
+        return {
+          filter: vi.fn(() => ({
+            count: vi.fn(async () => (mentionShown() && !options.mentionById ? 1 : 0)),
+            nth: vi.fn(() => row),
+          })),
+        };
+      }
       if (selector.includes("connector_openai_deep_research")) {
         return { first: () => ({ ...mentionOption, isVisible: vi.fn(async () => mentionShown() && options.mentionById === true) }) };
       }
@@ -249,6 +299,8 @@ function scenario(options: {
 
   firstResolved.mockImplementation(async (_page: Page, selectors?: string[]) => {
     if (selectors === SELECTORS.composer) return composerFake;
+    if (selectors === SELECTORS.thinkingPowerButton) return modelTrigger;
+    if (selectors?.some((selector) => selector.startsWith("header button"))) return headerTrigger;
     if (selectors?.some((selector) => selector.includes("composer-plus-btn"))) return plus;
     if (selectors?.some((selector) => selector.includes("form") && selector.includes("Deep research"))) {
       return selected && options.chipExposed !== false && !popoverOpen ? toggle : null;
@@ -267,6 +319,10 @@ function scenario(options: {
     rangeSelected: () => rangeSelected,
     scrolled: () => scrolled,
     mentionOption,
+    chatButton,
+    modelTrigger,
+    headerTrigger,
+    url: () => url,
   };
 }
 
@@ -994,6 +1050,138 @@ describe("native Deep Research lookup, round 3 (P-035 2026-12-15)", () => {
       expect(test.page.keyboard.type).not.toHaveBeenCalled();
       expect(test.rangeSelected()).toBe(false);
       expect(out).toContain("[cgpro:deep-research] dollar-mention skipped draft=user_text");
+    } finally {
+      log.mockRestore();
+    }
+  });
+});
+
+// P-035 2026-12-15 round 4. Live 10:33-10:37: no Deep research row anywhere;
+// `@deep` showed a FILE picker. Reddit: Deep Research only appears in Chat mode.
+describe("native Deep Research, round 4: Chat mode and strict mentions (P-035 2026-12-15)", () => {
+  function lines() {
+    const out: string[] = [];
+    const log = vi.spyOn(console, "error").mockImplementation((line: unknown) => { out.push(String(line)); });
+    return { out, log };
+  }
+
+  it("never clicks a file row named exactly like the mode from the @deep picker", async () => {
+    const { log } = lines();
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const test = scenario({ searchOnly: true, focus: "composer", mention: "@deep", mentionIsFile: true });
+
+      await expect(setDeepResearch(test.page, true)).rejects.toThrow("not exposed in the composer tool picker");
+      expect(test.mentionOption.click).not.toHaveBeenCalled();
+      expect(test.composerTyped()).toBe("");
+    } finally {
+      vi.useRealTimers();
+      log.mockRestore();
+    }
+  });
+
+  it("logs each scroll step on the inner scroller and the end of the list", async () => {
+    const { out, log } = lines();
+    try {
+      const test = scenario({ searchOnly: true, scrollToRow: 2 });
+
+      await expect(setDeepResearch(test.page, true)).resolves.toBe(true);
+      expect(out).toContain("[cgpro:deep-research] scroll step=1 div top=288 height=432/360");
+      expect(out).toContain("[cgpro:deep-research] plus-menu search route=scroll steps=2");
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  it("switches a visible Chat/Work control to Chat, then finds and verifies the row", async () => {
+    const { out, log } = lines();
+    try {
+      const test = scenario({ searchOnly: true, focus: "other", chatWork: true, chatRevealsRow: true });
+
+      await expect(setDeepResearch(test.page, true)).resolves.toBe(true);
+
+      expect(test.chatButton.click).toHaveBeenCalledTimes(1);
+      const before = out.indexOf("[cgpro:deep-research] mode-before-shot=/logs/failures/1-pid1.png");
+      const after = out.indexOf("[cgpro:deep-research] mode-after-shot=/logs/failures/1-pid1.png");
+      const toggled = out.indexOf("[cgpro:deep-research] mode=chat route=toggle");
+      expect(before).toBeGreaterThanOrEqual(0);
+      expect(after).toBeGreaterThan(before);
+      expect(toggled).toBeGreaterThan(after);
+      expect(out).toContain("[cgpro:deep-research] mode=chat row=found");
+      expect(test.toggle.click).toHaveBeenCalledTimes(1);
+      expect(requireSelector).toHaveBeenCalledWith(
+        test.page, SELECTORS.deepResearchSelected, "selected native Deep Research", 8_000,
+      );
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  it("stops before submit, naming the project-binding gate, when Chat leaves the project page", async () => {
+    const { out, log } = lines();
+    try {
+      const test = scenario({ searchOnly: true, focus: "other", chatWork: true, chatRevealsRow: true, chatLeavesProject: true });
+
+      await expect(setDeepResearch(test.page, true)).rejects.toThrow(
+        "Deep Research in Chat mode failed the project-binding gate",
+      );
+      expect(test.toggle.click).not.toHaveBeenCalled();
+      expect(out).toContain("[cgpro:deep-research] mode=chat gate=project-binding failed");
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  it("names the Pro maximum gate when Deep Research in Chat mode cannot meet it", async () => {
+    const { out, log } = lines();
+    try {
+      const test = scenario({
+        searchOnly: true, focus: "other", chatWork: true, chatRevealsRow: true, effortExposed: false,
+      });
+
+      await expect(setDeepResearch(test.page, true)).rejects.toThrow(
+        "Deep Research in Chat mode failed the Pro maximum gate (ensureProSixMaximum)",
+      );
+      expect(out).toContain("[cgpro:deep-research] mode=chat gate=pro-maximum failed");
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  it("does not switch when Chat is already selected; fails closed", async () => {
+    const { out, log } = lines();
+    try {
+      const test = scenario({ searchOnly: true, focus: "other", chatWork: true, chatInitiallySelected: true });
+
+      await expect(setDeepResearch(test.page, true)).rejects.toThrow("Chat mode is already selected");
+      expect(test.chatButton.click).not.toHaveBeenCalled();
+      expect(out).toContain("[cgpro:deep-research] mode=chat route=already");
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  it("without a Chat/Work control, maps the model picker and header menu without selecting, then fails closed", async () => {
+    const { out, log } = lines();
+    try {
+      const test = scenario({ searchOnly: true, focus: "other", menuEntries: ["Default", "6.3 Astra Pro"] });
+
+      await expect(setDeepResearch(test.page, true)).rejects.toThrow(
+        'no Chat/Work control visible; model picker=["Default","6.3 Astra Pro"]; header menu=["Default","6.3 Astra Pro"]',
+      );
+
+      expect(test.modelTrigger.click).toHaveBeenCalledTimes(1);
+      expect(test.headerTrigger.click).toHaveBeenCalledTimes(1);
+      expect(test.toggle.click).not.toHaveBeenCalled();
+      expect(out).toContain("[cgpro:deep-research] header-shot=/logs/failures/1-pid1.png");
+      expect(out).toContain("[cgpro:deep-research] model-picker-shot=/logs/failures/1-pid1.png");
+      expect(out).toContain("[cgpro:deep-research] header-menu-shot=/logs/failures/1-pid1.png");
+      expect(out).toContain('[cgpro:deep-research] model-picker entries=["Default","6.3 Astra Pro"]');
+      expect(out).toContain("[cgpro:deep-research] mode=unknown control=none");
+      // Each opened menu is closed with Escape, never by choosing an entry.
+      const escapes = (test.page.keyboard.press as unknown as { mock: { calls: unknown[][] } }).mock.calls
+        .filter(([key]) => key === "Escape").length;
+      expect(escapes).toBeGreaterThanOrEqual(2);
     } finally {
       log.mockRestore();
     }
