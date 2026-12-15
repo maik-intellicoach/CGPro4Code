@@ -63,6 +63,12 @@ export interface LatestTurnConnectorState {
    * content (a thinking preamble, a widget, etc.).
    */
   currentText: string | null;
+  /**
+   * P-035 2026-12-15. The current message's raw `metadata` object, for the
+   * content-light identity line (`formatRecordMetadataShape`); absent or null
+   * when the record has none.
+   */
+  currentMetadata?: Record<string, unknown> | null;
 }
 
 type JsonObject = Record<string, unknown>;
@@ -154,6 +160,7 @@ export function extractLatestTurnConnectorState(
           ? currentParts.filter((part): part is string => typeof part === "string").join("\n")
           : "")
       : null,
+    currentMetadata,
   };
 }
 

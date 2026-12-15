@@ -37,6 +37,7 @@ import { requireAccount, verifyFiling, type FilingProof } from "../api/conversat
 import { joinSelectors, SELECTORS as SELECTORS_DUMP } from "../browser/selectors.js";
 import { fetchLatestTurnConnectorState, type LatestTurnConnectorState, fetchLatestNativeResearchReport, fetchNativeResearchUserNodes, type NativeResearchReport } from "../api/conversations.js";
 import { formatPreSendProof } from "./proof-line.js";
+import { formatRecordMetadataShape, servedModelVerdict } from "./model-identity.js";
 
 const CONNECTOR_EVIDENCE_POLL_MS = 30_000;
 const CONNECTOR_EVIDENCE_RATE_LIMIT_BACKOFF_MS = 120_000;
@@ -318,6 +319,11 @@ function runAskInner(
   const nativeState: { report: NativeResearchReport | null } = { report: null };
   let nextNativeReportPollAt = 0;
   let nativeMaximumVerified = false;
+  // P-035 2026-12-15. This turn's own pre-send proof resolved: Pro effort at
+  // maximum power on the picker's newest model. Set only where
+  // `ensureProSixMaximum` returned below; the identity rule reads it, never
+  // the page again.
+  let proPreSendVerified = false;
   // The connector this turn owns once `setConnector` succeeded, in the same
   // trimmed form the preflight records. Passed to `sendPrompt` so a pre-submit
   // refusal can prove the connector turn's own draft (token plus prompt) before
@@ -492,6 +498,7 @@ function runAskInner(
               }
               if (modelSlug === "gpt-6-pro" || opts.deepResearch) {
                 const selection = await ensureProSixMaximum(page);
+                proPreSendVerified = true;
                 if (opts.deepResearch) nativeMaximumVerified = true;
                 emitter.push({ type: "tool", name: "model-thinking-verified", meta: selection });
                 console.error(formatPreSendProof({
@@ -824,9 +831,19 @@ function runAskInner(
       // Native research uses a separate app engine. Maik approved the verified
       // maximum UI setting as its acceptance basis (2026-09-09); retain the
       // engine identity as provenance without claiming it is the UI model.
-      const wantedPro = (modelSlug ?? "").toLowerCase().includes("pro");
-      const gotPro = (actualModel ?? "").toLowerCase().includes("pro");
-      if (wantedPro && !gotPro && !(nativeState.report && nativeMaximumVerified)) {
+      // P-035 2026-12-15. Evidence of whether the record itself marks Pro.
+      if (finishedMessage) console.error(formatRecordMetadataShape(finishedMessage.currentMetadata ?? null));
+      const verdict = servedModelVerdict({
+        wanted: modelSlug,
+        served: actualModel,
+        nativeReport: nativeState.report !== null,
+        nativeMaximumVerified,
+        proPreSendVerified,
+      });
+      if (!verdict.mismatch && verdict.basis === "pre-send-proof") {
+        console.error(`[cgpro:model] pro identity via pre-send proof slug=${actualModel}`);
+      }
+      if (verdict.mismatch) {
         const msg = opts.deepResearch
           ? `Native research reports engine "${actualModel ?? "unknown"}" while the requested UI model was "${modelSlug}"; their identity mapping is unverified.`
           :
