@@ -29,7 +29,8 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { appendFileSync, openSync, writeSync, mkdirSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { captureFailureShot } from "../browser/failure-shot.js";
+import { dirname } from "node:path";
 import type { Browser, Page } from "patchright";
 import { describeWindow, isP045LaneProfile, openSession, parkWindow, showWindow, type Session } from "../browser/session.js";
 import { profileDir } from "../store/paths.js";
@@ -2708,29 +2709,6 @@ async function describeFailure(page: Page, timeoutMs = selectorDiagnosticTimeout
 }
 
 const SCREENSHOT_TIMEOUT_MS = 3_000;
-
-/**
- * P-035 2026-09-21. A picture beside the identity. The identity says which page
- * this is in words; the picture says what it looked like, which is what a human
- * can read at a glance and what no amount of counting replaces.
- *
- * Written to `<log dir>/failures/`, NOT to the temp dir the older failure
- * screenshots use: those evaporate on the next reboot, and this one is the
- * artifact someone is asked to look at later. Best-effort in both directions --
- * a screenshot never masks the failure it illustrates, and it is bounded so a
- * throttled renderer cannot hold the slot for it.
- */
-async function captureFailureShot(page: Page): Promise<string> {
-  const dir = join(dirname(DAEMON_LOG), "failures");
-  const path = join(dir, `${Date.now()}-pid${process.pid}.png`);
-  try {
-    mkdirSync(dir, { recursive: true });
-    await page.screenshot({ path, fullPage: false });
-    return path;
-  } catch (error) {
-    return `unavailable (${(error as Error).message.slice(0, 60)})`;
-  }
-}
 
 const IDENTITY_CAPTURE_MAX = 120;
 
