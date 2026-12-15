@@ -59,6 +59,15 @@ function scenario(options: {
   searchBox?: boolean;
   /** Where focus sits when the menu-root route would type. */
   focus?: "menu" | "composer" | "none" | "other";
+  /**
+   * Round 2: the '+' menu is composer-anchored; text typed in the composer
+   * filters it, so the row appears once the composer holds the query.
+   */
+  composerFilter?: boolean;
+  /** User text already in the composer (outside chips). */
+  composerText?: string;
+  /** The typed query survives every Backspace (cleanup must fail closed). */
+  stuckQuery?: boolean;
 } = {}) {
   let mentionPresent = options.mentionRemovedAfter !== undefined;
   let caretPlaced = false;
@@ -70,7 +79,9 @@ function scenario(options: {
   const effortExposed = options.effortExposed ?? true;
   let searched = "";
   let composerTyped = "";
-  const rowVisible = () => exposed && (!options.searchOnly || /deep research/i.test(searched));
+  let rangeSelected = false;
+  const rowVisible = () => exposed && (!options.searchOnly || /deep research/i.test(searched)
+    || (options.composerFilter === true && /deep research/i.test(composerTyped)));
   const searchBox = {
     getAttribute: vi.fn(async (name: string) => (name === "placeholder" ? "Search" : null)),
     fill: vi.fn(async (value: string) => { searched = value; }),
@@ -117,6 +128,9 @@ function scenario(options: {
       press: vi.fn(async (key: string) => {
         if (key === "End") power = "4";
         else if (key === "Backspace") {
+          // Round 2: Backspace over the selected typed-query text node.
+          if (rangeSelected && !options.stuckQuery) composerTyped = "";
+          rangeSelected = false;
           if (caretPlaced) backspaces += 1;
           caretPlaced = false;
           if (backspaces >= (options.mentionRemovedAfter ?? Infinity)) mentionPresent = false;
@@ -152,7 +166,15 @@ function scenario(options: {
         return mentionPresent;
       }
       // P-035 2026-12-15: where focus sits before the menu-root search types.
+      // Round 2: the structural menu-shape line (content-light).
+      if (keys.includes("fieldSelector")) return { active: { tag: "div" }, pickers: [], searchText: [] };
       if (keys.includes("pickerSelector")) return options.focus ?? "menu";
+      // Round 2: the composer's typed text outside chips; `select` marks the node.
+      if (keys.includes("atomSelector")) {
+        const text = `${options.composerText ?? ""} ${composerTyped}`.replace(/\s+/g, " ").trim();
+        if ((arg as { select: boolean }).select && text !== "") rangeSelected = true;
+        return text;
+      }
       if (keys.includes("selectedSelector")) return "row=\"6Pro\" menus=1 menuItems=[] sliders=[4/4]";
       return { entries: options.pickerEntries ?? ["Latest", "GPT-5.6 Sol"], checkedIndex: 0 };
     }),
@@ -198,6 +220,7 @@ function scenario(options: {
     mentionPresent: () => mentionPresent,
     searched: () => searched,
     composerTyped: () => composerTyped,
+    rangeSelected: () => rangeSelected,
   };
 }
 
@@ -713,7 +736,7 @@ describe("native Deep Research via the '+' menu search (P-035 2026-12-15)", () =
     }
   });
 
-  it.each(["composer", "none", "other"] as const)(
+  it.each(["none", "other"] as const)(
     "types nothing and fails closed when focus is %s, never writing into the composer",
     async (focus) => {
       const log = vi.spyOn(console, "error").mockImplementation(() => {});
@@ -756,5 +779,88 @@ describe("native Deep Research via the '+' menu search (P-035 2026-12-15)", () =
 
     expect(test.searchBox.fill).not.toHaveBeenCalled();
     expect(test.page.keyboard.type).not.toHaveBeenCalled();
+  });
+});
+
+// P-035 2026-12-15 round 2. Live 10:01 SGT: `plus-menu search skipped
+// focus=composer`, no search box. The new '+' menu is composer-anchored and
+// typed composer text filters it, like an @/$ mention.
+describe("native Deep Research via the composer-anchored menu filter (P-035 2026-12-15 round 2)", () => {
+  function lines() {
+    const out: string[] = [];
+    const log = vi.spyOn(console, "error").mockImplementation((line: unknown) => { out.push(String(line)); });
+    return { out, log };
+  }
+
+  it("types the query in an empty composer, selects the row, then removes the typed query and proves it gone", async () => {
+    const { out, log } = lines();
+    try {
+      const test = scenario({ searchOnly: true, focus: "composer", composerFilter: true });
+
+      await expect(setDeepResearch(test.page, true)).resolves.toBe(true);
+
+      expect(test.page.keyboard.type).toHaveBeenCalledWith("deep research");
+      expect(test.toggle.click).toHaveBeenCalledTimes(1);
+      expect(out).toContain("[cgpro:deep-research] plus-menu search route=composer-filter");
+      expect(out).toContain("[cgpro:deep-research] composer query removed rounds=1");
+      expect(test.composerTyped()).toBe("");
+      // The chip check runs after the cleanup, on a composer without the query.
+      expect(requireSelector).toHaveBeenCalledWith(
+        test.page, SELECTORS.deepResearchSelected, "selected native Deep Research", 8_000,
+      );
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  it("removes the typed query when the row never appears, then fails closed with the not-exposed error and a menu-shape line", async () => {
+    const { out, log } = lines();
+    try {
+      const test = scenario({ searchOnly: true, focus: "composer" });
+
+      await expect(setDeepResearch(test.page, true)).rejects.toThrow(
+        "ChatGPT native Deep Research is not exposed in the composer tool picker",
+      );
+
+      expect(test.page.keyboard.type).toHaveBeenCalledWith("deep research");
+      expect(test.composerTyped()).toBe("");
+      expect(test.toggle.click).not.toHaveBeenCalled();
+      expect(out.some(line => line.startsWith("[cgpro:deep-research] menu-shape={"))).toBe(true);
+      expect(out).toContain("[cgpro:deep-research] composer query removed rounds=1");
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  it("throws a clear pre-submit error when the typed query cannot be removed", async () => {
+    const { log } = lines();
+    try {
+      const test = scenario({ searchOnly: true, focus: "composer", composerFilter: true, stuckQuery: true });
+
+      await expect(setDeepResearch(test.page, true)).rejects.toThrow(
+        "ChatGPT Deep research query typed into the composer could not be removed; refusing to submit",
+      );
+      expect(test.composerTyped()).toBe("deep research");
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  it("keeps today's skip when the composer holds user text: nothing is typed, nothing is removed", async () => {
+    const { out, log } = lines();
+    try {
+      const test = scenario({ searchOnly: true, focus: "composer", composerFilter: true, composerText: "my draft" });
+
+      await expect(setDeepResearch(test.page, true)).rejects.toThrow(
+        "ChatGPT native Deep Research is not exposed in the composer tool picker",
+      );
+
+      expect(test.page.keyboard.type).not.toHaveBeenCalled();
+      expect(test.rangeSelected()).toBe(false);
+      expect(out).toContain("[cgpro:deep-research] plus-menu search skipped focus=composer draft=user_text");
+      expect(out.some(line => line.startsWith("[cgpro:deep-research] menu-shape="))).toBe(true);
+    } finally {
+      log.mockRestore();
+    }
   });
 });

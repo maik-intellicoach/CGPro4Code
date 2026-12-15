@@ -1841,10 +1841,16 @@ export async function setDeepResearch(page: Page, on = true): Promise<boolean> {
   // Project composers hydrate their tool menu asynchronously. A snapshot
   // taken immediately after opening the menu can falsely report no mode.
   await page.waitForTimeout(5_000);
-  const toggle = await findDeepResearchToggle(page);
+  const { toggle, composerQuery } = await findDeepResearchToggle(page);
+  // P-035 2026-12-15 (round 2). A query typed into the composer is removed on
+  // every exit below, success or not, before anything else reads the draft.
+  const removeQuery = async (): Promise<void> => {
+    if (composerQuery) await removeComposerDeepResearchQuery(page);
+  };
   if (!toggle) {
     const visible = await recordConnectorDiagnostics(page);
     await page.keyboard.press("Escape").catch(() => undefined);
+    await removeQuery();
     const detail = visible.length > 0 ? `; visible entries=${JSON.stringify(visible)}` : "";
     throw new Error(`ChatGPT native Deep Research is not exposed in the composer tool picker${detail}`);
   }
@@ -1864,6 +1870,7 @@ export async function setDeepResearch(page: Page, on = true): Promise<boolean> {
   // picker row's ARIA state is not consulted, the same row is clicked again.
   if (on && (await selected(toggle))) {
     await page.keyboard.press("Escape").catch(() => undefined);
+    await removeQuery();
     if (on) await verifyMaximum();
     return on;
   }
@@ -1887,6 +1894,7 @@ export async function setDeepResearch(page: Page, on = true): Promise<boolean> {
     if (!dispatched) {
       await recordConnectorDiagnostics(page);
       await page.keyboard.press("Escape").catch(() => undefined);
+      await removeQuery();
       throw new Error(on
         ? "ChatGPT native Deep Research was visible but could not be selected"
         : "ChatGPT native Deep Research could not be turned off");
@@ -1897,6 +1905,7 @@ export async function setDeepResearch(page: Page, on = true): Promise<boolean> {
   // chip instead of trusting a successful click or a stale picker locator.
   await page.waitForTimeout(5_000);
   await page.keyboard.press("Escape").catch(() => undefined);
+  await removeQuery();
   const verified = on
     ? await requireSelector(page, SELECTORS.deepResearchSelected, "selected native Deep Research", 8_000).catch(() => null)
     : await firstResolved(page, SELECTORS.deepResearchSelected);
@@ -2085,9 +2094,10 @@ async function readDeepResearchTooltip(page: Page, toggle: Locator): Promise<voi
  * preflight's home step (`goHome` + `waitForComposerHydrated`), then the tools
  * popover, then the row's text (and, G4-C, its hover tooltip when the text
  * names no count), then Escape and a check that the popover
- * closed. It never clicks the row and never submits; it types only into the
- * '+' menu's own search (P-035 2026-12-15, `findDeepResearchToggle`), never
- * into the composer.
+ * closed. It never clicks the row and never submits. To find the row it may
+ * type into the '+' menu's search or, on an empty composer, into the
+ * composer-anchored menu filter (P-035 2026-12-15, `findDeepResearchToggle`);
+ * that typed query is removed and proven gone before returning.
  */
 export async function readDeepResearchQuota(page: Page): Promise<DeepResearchQuota> {
   await goHome(page);
@@ -2095,14 +2105,17 @@ export async function readDeepResearchQuota(page: Page): Promise<DeepResearchQuo
   if (!(await openComposerToolsPopover(page))) {
     throw new Error("ChatGPT composer tools popover is unavailable");
   }
-  const toggle = await findDeepResearchToggle(page);
+  const { toggle, composerQuery } = await findDeepResearchToggle(page);
   if (!toggle) {
     await page.keyboard.press("Escape").catch(() => undefined);
+    if (composerQuery) await removeComposerDeepResearchQuery(page);
     throw new Error("ChatGPT native Deep Research is not exposed in the composer tool picker");
   }
   const read = await readDeepResearchRow(page, toggle);
   await page.keyboard.press("Escape");
   await page.waitForTimeout(300);
+  // P-035 2026-12-15 (round 2): the idle page leaves no typed query behind.
+  if (composerQuery) await removeComposerDeepResearchQuery(page);
   if (await toggle.isVisible().catch(() => false)) {
     throw new Error("ChatGPT composer tools popover did not close after Escape");
   }
@@ -2118,6 +2131,9 @@ export async function readDeepResearchQuota(page: Page): Promise<DeepResearchQuo
  */
 const DEEP_RESEARCH_MENU_QUERY = "deep research";
 
+/** Where `searchPlusMenuForDeepResearch` entered the query, or `none`. */
+type DeepResearchSearchRoute = "search-box" | "menu-root" | "composer-filter" | "none";
+
 /**
  * P-035 2026-12-15. Resolve the Deep research row in the open '+' menu.
  *
@@ -2126,31 +2142,48 @@ const DEEP_RESEARCH_MENU_QUERY = "deep research";
  * `connector_openai_deep_research`) is reached only through the menu's search,
  * the same way installed connectors are (`selectConnectorFromPlusMenu`). So
  * when the row is absent, search for it and wait once more; still absent is
- * the caller's fail-closed error, as before.
+ * the caller's fail-closed error, as before, after one `menu-shape` line.
+ *
+ * `composerQuery` is true when the query went into the composer (round 2,
+ * the composer-filter route): the caller then owes
+ * `removeComposerDeepResearchQuery` on every exit, success or not.
  */
-async function findDeepResearchToggle(page: Page): Promise<Locator | null> {
+async function findDeepResearchToggle(page: Page): Promise<{ toggle: Locator | null; composerQuery: boolean }> {
   const toggle = await requireSelector(page, SELECTORS.deepResearchToggle, "native Deep Research", 8_000)
     .catch(() => null);
-  if (toggle) return toggle;
-  if (!(await searchPlusMenuForDeepResearch(page))) return null;
-  await page.waitForTimeout(300);
-  return requireSelector(page, SELECTORS.deepResearchToggle, "native Deep Research", 8_000).catch(() => null);
+  if (toggle) return { toggle, composerQuery: false };
+  const route = await searchPlusMenuForDeepResearch(page);
+  const composerQuery = route === "composer-filter";
+  let found: Locator | null = null;
+  if (route !== "none") {
+    await page.waitForTimeout(300);
+    found = await requireSelector(page, SELECTORS.deepResearchToggle, "native Deep Research", 8_000).catch(() => null);
+  }
+  if (!found) await logDeepResearchMenuShape(page);
+  return { toggle: found, composerQuery };
 }
 
 /**
- * P-035 2026-12-15. Type the Deep research query into the open '+' menu, never
- * into the composer. Mirrors `selectConnectorFromPlusMenu`: fill the menu's
- * search box (`pluginSearchBox`, which already excludes the composer), else,
- * on the command-menu build with no textbox, type at the focused menu root.
- * That keyboard route first proves the focused element sits inside an open
- * picker and in no composer; any other focus (composer, body, elsewhere)
- * types nothing. Returns whether the query was entered. Never throws.
+ * P-035 2026-12-15. Enter the Deep research query, never into user text.
+ * Mirrors `selectConnectorFromPlusMenu`: fill the menu's search box
+ * (`pluginSearchBox`, which already excludes the composer), else type at the
+ * focused element in one of two proven places:
+ * - focus inside an open picker and in no composer: the menu root;
+ * - round 2, live 10:01 SGT (`skipped focus=composer`, no search box): the new
+ *   '+' menu is composer-anchored, focus stays in the composer and typed text
+ *   filters the menu like an @/$ mention. That route runs only when the
+ *   composer holds no user text (`composerTypedText` is "": chips such as the
+ *   connector pill or the Deep Research pill do not count), and the caller
+ *   removes the typed query afterwards. With user text it is skipped as before.
+ * Any other focus (body, elsewhere) types nothing. Never throws.
  */
-async function searchPlusMenuForDeepResearch(page: Page): Promise<boolean> {
+async function searchPlusMenuForDeepResearch(page: Page): Promise<DeepResearchSearchRoute> {
+  let route: DeepResearchSearchRoute = "none";
   try {
     const box = await pluginSearchBox(page);
     if (box) {
       await box.fill(DEEP_RESEARCH_MENU_QUERY);
+      route = "search-box";
     } else {
       const focus = await page.evaluate(({ composerSelector, pickerSelector }) => {
         const active = document.activeElement as HTMLElement | null;
@@ -2159,17 +2192,160 @@ async function searchPlusMenuForDeepResearch(page: Page): Promise<boolean> {
         if (composers.some(composer => composer === active || composer.contains(active))) return "composer";
         return active.closest(pickerSelector) !== null ? "menu" : "other";
       }, { composerSelector: joinSelectors(SELECTORS.composer), pickerSelector: OPEN_PICKER_SELECTOR });
-      if (focus !== "menu") {
+      if (focus === "menu") {
+        route = "menu-root";
+      } else if (focus === "composer") {
+        const draft = await composerTypedText(page, false);
+        if (draft !== "") {
+          console.error(`[cgpro:deep-research] plus-menu search skipped focus=composer draft=${draft === null ? "unreadable" : "user_text"}`);
+          return "none";
+        }
+        // Set before typing: a partial type still leaves text the caller removes.
+        route = "composer-filter";
+      } else {
         console.error(`[cgpro:deep-research] plus-menu search skipped focus=${String(focus)}`);
-        return false;
+        return "none";
       }
       await page.keyboard.type(DEEP_RESEARCH_MENU_QUERY);
     }
-    console.error(`[cgpro:deep-research] plus-menu search route=${box ? "search-box" : "menu-root"}`);
-    return true;
+    console.error(`[cgpro:deep-research] plus-menu search route=${route}`);
   } catch {
-    return false;
+    // A failed fill or type: report the route reached, so a composer query
+    // that may be partly typed is still removed by the caller.
   }
+  return route;
+}
+
+/** Non-editable composer atoms (chips, pills, mentions): never user text. */
+const COMPOSER_ATOM_SELECTOR = '[contenteditable="false"], [data-inline-selection-pill]';
+
+/**
+ * P-035 2026-12-15 (round 2). The composer's typed text: its visible text
+ * nodes outside non-editable atoms (connector pill, Deep Research pill, app
+ * mentions), whitespace-collapsed. "" means no user text; null means no
+ * focused or visible contenteditable composer could be read. With `select`,
+ * the FIRST such text node is selected (the `deepResearchMention` caret
+ * pattern), so one Backspace removes exactly that node's text and never a chip.
+ */
+async function composerTypedText(page: Page, select: boolean): Promise<string | null> {
+  const text = await page.evaluate(({ composerSelector, atomSelector, select }) => {
+    const composers = Array.from(document.querySelectorAll<HTMLElement>(composerSelector))
+      .filter(composer => composer.isContentEditable);
+    const active = document.activeElement;
+    const composer = composers.find(candidate => active !== null && (candidate === active || candidate.contains(active)))
+      ?? composers.find(candidate => candidate.getClientRects().length > 0);
+    if (!composer) return null;
+    const walker = document.createTreeWalker(composer, NodeFilter.SHOW_TEXT);
+    const nodes: Text[] = [];
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      const atom = node.parentElement?.closest(atomSelector) ?? null;
+      if (atom && atom !== composer && composer.contains(atom)) continue;
+      if ((node.textContent ?? "").trim() !== "") nodes.push(node as Text);
+    }
+    if (select && nodes.length > 0) {
+      composer.focus();
+      const range = document.createRange();
+      range.selectNodeContents(nodes[0]);
+      const selection = window.getSelection();
+      if (!selection) return null;
+      selection.removeAllRanges();
+      selection.addRange(range);
+    }
+    return nodes.map(node => node.textContent ?? "").join(" ").replace(/\s+/g, " ").trim();
+  }, { composerSelector: joinSelectors(SELECTORS.composer), atomSelector: COMPOSER_ATOM_SELECTOR, select })
+    .catch(() => null);
+  return typeof text === "string" ? text : null;
+}
+
+/** Bounded Backspace rounds for the typed query: one per leftover text node. */
+const COMPOSER_QUERY_CLEAR_ATTEMPTS = 4;
+
+/**
+ * P-035 2026-12-15 (round 2). Remove what the composer-filter route typed,
+ * success or not, and prove it is gone. The route ran only on a composer with
+ * no typed text, so any typed text now is ours; it must still read as part of
+ * the query (case-insensitive), else nothing is touched. Each round selects
+ * one leftover text node (`composerTypedText(page, true)`, never a chip) and
+ * presses Backspace. Returns once `composerTypedText` reads ""; otherwise
+ * throws, so the turn fails before submit rather than sending the query.
+ */
+async function removeComposerDeepResearchQuery(page: Page): Promise<void> {
+  for (let attempt = 0; attempt <= COMPOSER_QUERY_CLEAR_ATTEMPTS; attempt += 1) {
+    const text = await composerTypedText(page, false);
+    if (text === "") {
+      console.error(`[cgpro:deep-research] composer query removed rounds=${attempt}`);
+      return;
+    }
+    if (text === null || attempt === COMPOSER_QUERY_CLEAR_ATTEMPTS) break;
+    if (!DEEP_RESEARCH_MENU_QUERY.includes(text.toLowerCase())) {
+      throw new Error(
+        "ChatGPT composer holds text other than the Deep research query after the composer search; "
+        + "left untouched, refusing to submit",
+      );
+    }
+    if ((await composerTypedText(page, true)) === null) break;
+    await page.keyboard.press("Backspace");
+    await page.waitForTimeout(150);
+  }
+  throw new Error("ChatGPT Deep research query typed into the composer could not be removed; refusing to submit");
+}
+
+/**
+ * P-035 2026-12-15 (round 2). One content-light structural line when the
+ * Deep research row is still missing after the search: the focused element
+ * (tag, role, aria-label, placeholder, data-* attribute NAMES), each open
+ * picker root (tag, role, child count, its search-like fields with their
+ * placeholder or aria-label), and visible picker text naming a search, each
+ * capped at 80 characters. Composer text is never read. Never throws.
+ */
+async function logDeepResearchMenuShape(page: Page): Promise<void> {
+  const shape = await page.evaluate(({ composerSelector, pickerSelector, fieldSelector }) => {
+    const clip = (value: string | null | undefined): string | null =>
+      value === null || value === undefined ? null : value.replace(/\s+/g, " ").trim().slice(0, 80);
+    const composers = Array.from(document.querySelectorAll<HTMLElement>(composerSelector));
+    const inComposer = (element: Element): boolean => composers.some(composer => composer.contains(element));
+    const visible = (element: Element): boolean => element.getClientRects().length > 0;
+    const describe = (element: Element) => ({
+      tag: element.tagName.toLowerCase(),
+      role: element.getAttribute("role"),
+      ariaLabel: clip(element.getAttribute("aria-label")),
+      placeholder: clip(element.getAttribute("placeholder") ?? element.getAttribute("data-placeholder")),
+      data: Array.from(element.attributes).map(attr => attr.name).filter(name => name.startsWith("data-")).slice(0, 12),
+    });
+    const active = document.activeElement;
+    const pickers = Array.from(document.querySelectorAll(pickerSelector))
+      .filter(picker => visible(picker) && !inComposer(picker)).slice(0, 4);
+    const hints: string[] = [];
+    for (const picker of pickers) {
+      const walker = document.createTreeWalker(picker, NodeFilter.SHOW_TEXT);
+      for (let node = walker.nextNode(); node && hints.length < 6; node = walker.nextNode()) {
+        const parent = node.parentElement;
+        if (!parent || inComposer(parent) || !visible(parent)) continue;
+        const text = clip(node.textContent);
+        if (text && /type to search|search/i.test(text) && !hints.includes(text)) hints.push(text);
+      }
+    }
+    return {
+      active: active && active !== document.body ? describe(active) : null,
+      pickers: pickers.map(picker => ({
+        tag: picker.tagName.toLowerCase(),
+        role: picker.getAttribute("role"),
+        children: picker.childElementCount,
+        fields: Array.from(picker.querySelectorAll(fieldSelector)).filter(field => !inComposer(field)).slice(0, 6).map(field => ({
+          tag: field.tagName.toLowerCase(),
+          role: field.getAttribute("role"),
+          placeholder: clip(field.getAttribute("placeholder") ?? field.getAttribute("data-placeholder")),
+          ariaLabel: clip(field.getAttribute("aria-label")),
+        })),
+      })),
+      searchText: hints,
+    };
+  }, {
+    composerSelector: joinSelectors(SELECTORS.composer),
+    pickerSelector: OPEN_PICKER_SELECTOR,
+    fieldSelector: 'input, textarea, [role="combobox"], [role="searchbox"], [contenteditable]',
+  }).catch(() => null);
+  console.error(`[cgpro:deep-research] menu-shape=${shape === null ? "unreadable" : JSON.stringify(shape)}`);
 }
 
 async function openComposerToolsPopover(page: Page): Promise<boolean> {
